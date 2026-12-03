@@ -921,6 +921,97 @@ test("notifyPmWebhook routes matching repo/projectKey to specialist PM webhook a
   assert.equal(deliveries[2].headers["X-OpenBot-Signature"], `sha256=${expectedSig3}`);
 });
 
+test("notifyPmWebhook supports Rakazo Bearer + Idempotency-Key auth (auto-detected & explicit) alongside OpenBot HMAC", async () => {
+  const deliveries = [];
+  let rakazoAttempts = 0;
+  const fakeFetch = async (url, init) => {
+    deliveries.push({ url, headers: init.headers, rawBody: init.body });
+    if (url.includes("/api/v1/bots/bot-jianghu/webhook")) {
+      rakazoAttempts += 1;
+      if (rakazoAttempts === 1) return new Response("upstream 502", { status: 502 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const cfg = {
+    pmWebhook: {
+      url: "https://signal.openbot.run/v1/webhooks/chief-default",
+      secret: "whsec_openbot_default",
+      routes: [
+        {
+          name: "jianghu-rakazo",
+          repos: ["anilpixel/jianghu"],
+          projectKeys: ["jianghu"],
+          url: "https://bot.viblab.dev/api/v1/bots/bot-jianghu/webhook",
+          secret: "rkz_wh_jianghu_secret",
+        },
+        {
+          name: "explicit-bearer",
+          repos: ["anilpixel/custom-repo"],
+          projectKeys: [],
+          url: "https://custom.example.com/hook",
+          secret: "custom_bearer_token",
+          authMode: "bearer",
+        },
+      ],
+    },
+  };
+
+  // 1) Rakazo URL auto-detected -> Bearer + stable Idempotency-Key across 5xx retry, no X-OpenBot headers
+  const okRakazo = await notifyPmWebhook({
+    cfg,
+    fetchImpl: fakeFetch,
+    retryDelayMs: 1,
+    event: {
+      kind: "pr_opened",
+      ciState: "ok",
+      githubRepo: "anilpixel/jianghu",
+      issueIdentifier: "PER-1300",
+    },
+  });
+  assert.equal(okRakazo, true);
+  assert.equal(rakazoAttempts, 2);
+  assert.equal(deliveries[0].headers.Authorization, "Bearer rkz_wh_jianghu_secret");
+  assert.equal(deliveries[1].headers.Authorization, "Bearer rkz_wh_jianghu_secret");
+  assert.ok(deliveries[0].headers["Idempotency-Key"]);
+  assert.equal(deliveries[0].headers["Idempotency-Key"], deliveries[1].headers["Idempotency-Key"]);
+  assert.equal(deliveries[0].headers["X-OpenBot-Signature"], undefined);
+  const parsedBody = JSON.parse(deliveries[0].rawBody);
+  assert.equal(parsedBody.type, "agy.pr_opened");
+  assert.equal(parsedBody.data.issueIdentifier, "PER-1300");
+
+  // 2) Explicit authMode="bearer" on arbitrary URL
+  const okExplicit = await notifyPmWebhook({
+    cfg,
+    fetchImpl: fakeFetch,
+    event: {
+      kind: "agent_response",
+      githubRepo: "anilpixel/custom-repo",
+      issueIdentifier: "PER-1301",
+    },
+  });
+  assert.equal(okExplicit, true);
+  assert.equal(deliveries[2].url, "https://custom.example.com/hook");
+  assert.equal(deliveries[2].headers.Authorization, "Bearer custom_bearer_token");
+  assert.ok(deliveries[2].headers["Idempotency-Key"]);
+  assert.equal(deliveries[2].headers["X-OpenBot-Signature"], undefined);
+
+  // 3) Default OpenBot route stays HMAC-SHA256 unchanged
+  const okOpenBot = await notifyPmWebhook({
+    cfg,
+    fetchImpl: fakeFetch,
+    event: {
+      kind: "agent_response",
+      githubRepo: "anilpixel/other-repo",
+      issueIdentifier: "PER-1302",
+    },
+  });
+  assert.equal(okOpenBot, true);
+  assert.equal(deliveries[3].url, "https://signal.openbot.run/v1/webhooks/chief-default");
+  assert.equal(deliveries[3].headers.Authorization, undefined);
+  assert.ok(deliveries[3].headers["X-OpenBot-Signature"]?.startsWith("sha256="));
+});
+
 test("EdgeD1Store throttles identical runner_heartbeat writes within 60s and writes on change or expiry", async () => {
   const rawDb = createSqliteD1Binding();
   let heartbeatWrites = 0;

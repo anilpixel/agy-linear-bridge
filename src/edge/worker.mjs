@@ -141,6 +141,7 @@ function resolveEnvConfig(env) {
     pmWebhook: {
       url: String(env.PM_WEBHOOK_URL || "").trim(),
       secret: String(env.PM_WEBHOOK_SECRET || "").trim(),
+      authMode: String(env.PM_WEBHOOK_AUTH_MODE || "").trim().toLowerCase() || null,
       routes: parsePmWebhookRoutes(env.PM_WEBHOOK_ROUTES),
       filterEnabled: String(env.PM_WEBHOOK_FILTER_ENABLED || "true").toLowerCase() !== "false",
       forwardPrMerged: String(env.PM_WEBHOOK_FORWARD_PR_MERGED || "false").toLowerCase() === "true",
@@ -186,10 +187,21 @@ function parsePmWebhookRoutes(raw) {
           .filter(Boolean),
         url: String(r.url).trim(),
         secret: String(r.secret).trim(),
+        authMode: String(r.authMode || r.auth || "").trim().toLowerCase() || null,
       }));
   } catch {
     return [];
   }
+}
+
+export function resolvePmWebhookAuthMode(url, explicitAuthMode = null) {
+  const explicit = String(explicitAuthMode || "").trim().toLowerCase();
+  if (explicit === "bearer" || explicit === "rakazo") return "bearer";
+  if (explicit === "openbot" || explicit === "hmac") return "openbot";
+  if (/\/api\/v1\/bots\/[^/]+\/webhook(?:$|[?#])/i.test(String(url || ""))) {
+    return "bearer";
+  }
+  return "openbot";
 }
 
 export function resolvePmWebhookTarget(pmWebhook, event = {}) {
@@ -205,14 +217,24 @@ export function resolvePmWebhookTarget(pmWebhook, event = {}) {
       projectName && Array.isArray(route.projectNames) && route.projectNames.includes(projectName)
     );
     if (repoHit || keyHit || nameHit) {
-      return { url: route.url, secret: route.secret, routeName: route.name || "route" };
+      return {
+        url: route.url,
+        secret: route.secret,
+        authMode: resolvePmWebhookAuthMode(route.url, route.authMode),
+        routeName: route.name || "route",
+      };
     }
   }
 
   const url = String(pmWebhook?.url || "").trim();
   const secret = String(pmWebhook?.secret || "").trim();
   if (!url || !secret) return null;
-  return { url, secret, routeName: "default" };
+  return {
+    url,
+    secret,
+    authMode: resolvePmWebhookAuthMode(url, pmWebhook?.authMode),
+    routeName: "default",
+  };
 }
 
 function buildSessionCallback(publicBaseUrl, secret, agentSessionId) {
@@ -1558,7 +1580,7 @@ export async function notifyPmWebhook({
 }) {
   const target = resolvePmWebhookTarget(cfg?.pmWebhook, event);
   if (!target) return false;
-  const { url, secret, routeName } = target;
+  const { url, secret, authMode, routeName } = target;
 
   let filterDecision = null;
   if (cfg?.pmWebhook?.filterEnabled !== false) {
@@ -1613,14 +1635,27 @@ export async function notifyPmWebhook({
   });
   const ts = String(Math.floor(nowMs / 1000));
   const deliveryId = crypto.randomBytes(16).toString("hex");
-  const sig = crypto
-    .createHmac("sha256", secret)
-    .update(`${ts}.${deliveryId}.${body}`, "utf8")
-    .digest("hex");
+  const headers =
+    authMode === "bearer"
+      ? {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${secret}`,
+          "Idempotency-Key": deliveryId,
+        }
+      : {
+          "Content-Type": "application/json",
+          "X-OpenBot-Timestamp": ts,
+          "X-OpenBot-Delivery-Id": deliveryId,
+          "X-OpenBot-Signature": `sha256=${crypto
+            .createHmac("sha256", secret)
+            .update(`${ts}.${deliveryId}.${body}`, "utf8")
+            .digest("hex")}`,
+        };
 
   const logMeta = {
     kind: event?.kind || null,
     routeName,
+    authMode,
     agentSessionId: event?.agentSessionId || null,
     issueIdentifier: event?.issueIdentifier || null,
     projectKey: event?.projectKey || null,
@@ -1639,12 +1674,7 @@ export async function notifyPmWebhook({
           : undefined;
       const res = await fetchImpl(url, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-OpenBot-Timestamp": ts,
-          "X-OpenBot-Delivery-Id": deliveryId,
-          "X-OpenBot-Signature": `sha256=${sig}`,
-        },
+        headers,
         body,
         ...(signal ? { signal } : {}),
       });
