@@ -107,6 +107,11 @@ function resolveEnvConfig(env) {
     rawMaxRounds !== undefined && rawMaxRounds !== ""
       ? Math.max(0, Number(rawMaxRounds) || 0)
       : 3;
+  const rawMaxReviewRounds = env.GITHUB_MAX_REVIEW_ROUNDS;
+  const maxReviewRounds =
+    rawMaxReviewRounds !== undefined && rawMaxReviewRounds !== ""
+      ? Math.max(0, Number(rawMaxReviewRounds) || 0)
+      : 3;
 
   return {
     linear: {
@@ -128,6 +133,7 @@ function resolveEnvConfig(env) {
       reviewAutoResume:
         String(env.GITHUB_REVIEW_AUTO_RESUME || "true").toLowerCase() !== "false",
       maxCiFixRounds,
+      maxReviewRounds,
       ignoredActors: String(env.GITHUB_IGNORED_ACTORS || "")
         .split(/[,\s]+/)
         .map((s) => s.trim().toLowerCase())
@@ -969,6 +975,52 @@ async function processGitHubWebhookOnEdge({
       }
     }
 
+    const rawMax =
+      session.workflowPolicy?.maxReviewRounds ?? cfg.github.maxReviewRounds ?? 3;
+    const maxRounds = Number.isFinite(Number(rawMax)) ? Math.max(0, Number(rawMax)) : 3;
+    const prevAttempts = Number(session.reviewFixAttempts || 0);
+
+    if (prevAttempts >= maxRounds) {
+      await safeCreateActivity(linearClient, {
+        agentSessionId,
+        content: {
+          type: "elicitation",
+          body: [
+            `⚠️ GitHub PR #${ghEvent.prNumber} review feedback reached the limit after ${prevAttempts} automatic round(s) (\`maxReviewRounds=${maxRounds}\`). Human review required.`,
+            ghEvent.commentUrl || ghEvent.reviewUrl
+              ? `- Feedback: ${ghEvent.commentUrl || ghEvent.reviewUrl}`
+              : null,
+            session.prUrl || ghEvent.prUrl
+              ? `- Pull Request: ${session.prUrl || ghEvent.prUrl}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        },
+      });
+      await store.upsertSession(agentSessionId, {
+        status: "awaiting_clarification",
+        lastActivityType: "elicitation",
+      });
+      await notifyPmWebhook({
+        cfg,
+        fetchImpl,
+        ...pmWebhookOptions,
+        event: {
+          kind: "review_limit_reached",
+          agentSessionId,
+          issueIdentifier: session.issueIdentifier || "",
+          projectKey: session.projectKey || null,
+          githubRepo: ghEvent.repo || session.githubRepo || session.prRepo || null,
+          prUrl: session.prUrl || ghEvent.prUrl || null,
+          attempts: prevAttempts,
+          maxRounds,
+        },
+      });
+      return;
+    }
+
+    const attempts = prevAttempts + 1;
     const externalUrls = mergeExternalUrls(baseUrls, [
       { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
     ]);
@@ -977,6 +1029,7 @@ async function processGitHubWebhookOnEdge({
       prRepo: ghEvent.repo,
       prNumber: ghEvent.prNumber,
       ...(ghEvent.branch ? { prBranch: ghEvent.branch } : {}),
+      reviewFixAttempts: attempts,
       externalUrls,
       status: "queued_followup",
       lastActivityType: null,
@@ -987,7 +1040,7 @@ async function processGitHubWebhookOnEdge({
       agentSessionId,
       content: {
         type: "thought",
-        body: `💬 Received PR #${ghEvent.prNumber} review feedback (@${ghEvent.reviewer}) — queued cloud session resume...`,
+        body: `💬 Received PR #${ghEvent.prNumber} review feedback (@${ghEvent.reviewer}) — queued cloud session resume (attempt ${attempts}/${maxRounds})...`,
       },
     });
 
@@ -996,6 +1049,8 @@ async function processGitHubWebhookOnEdge({
       kind: "github_feedback",
       payload: {
         ghEvent,
+        attempts,
+        maxRounds,
         sessionCallback: buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId),
       },
     });
@@ -1045,6 +1100,16 @@ async function handleCloudSessionCallback({
   if (existingSession?.status === "stopped") {
     return Response.json(
       { ok: false, stopped: true, error: "Session has been stopped" },
+      { status: 409 }
+    );
+  }
+  if (existingSession?.status === "complete" || existingSession?.status === "error") {
+    return Response.json(
+      {
+        ok: false,
+        terminal: true,
+        error: `Session has already reached terminal state (${existingSession.status})`,
+      },
       { status: 409 }
     );
   }
