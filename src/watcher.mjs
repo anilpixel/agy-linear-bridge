@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { buildAccountSpawnSpec, resolveAccountAgyBin } from "./accounts.mjs";
 import { extractPullRequestUrls, mergeExternalUrls } from "./github-webhook.mjs";
 
 /**
@@ -11,6 +12,7 @@ export class RemoteStreamWatcher {
     config,
     linearClient,
     sessionStore,
+    resolveAccountFn = null,
     spawnImpl = spawn,
     logger = console,
     nowFn = () => Date.now(),
@@ -18,6 +20,7 @@ export class RemoteStreamWatcher {
     this.config = config;
     this.linearClient = linearClient;
     this.sessionStore = sessionStore;
+    this.resolveAccountFn = resolveAccountFn;
     this.spawnImpl = spawnImpl;
     this.logger = logger;
     this.nowFn = nowFn;
@@ -26,6 +29,18 @@ export class RemoteStreamWatcher {
 
   activeCount() {
     return this.active.size;
+  }
+
+  activeCountByAccount(accountId) {
+    const clean = String(accountId || "").trim();
+    if (!clean) return 0;
+    let count = 0;
+    for (const entry of this.active.values()) {
+      if (entry?.accountId === clean && !entry.stopped) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   _isSessionActive(agentSessionId) {
@@ -44,7 +59,7 @@ export class RemoteStreamWatcher {
     };
   }
 
-  start({ agentSessionId, conversationId, issueIdentifier = "", isResume = false }) {
+  start({ agentSessionId, conversationId, issueIdentifier = "", isResume = false, account = null }) {
     const settings = this._watcherSettings();
     if (!settings.enabled || !agentSessionId || !conversationId) {
       return false;
@@ -62,7 +77,8 @@ export class RemoteStreamWatcher {
     }
 
     const pythonBin = this.config?.launcher?.pythonBin || "python3";
-    const agyBin = this.config?.launcher?.agyBin || "agy";
+    const defaultAgyBin = this.config?.launcher?.agyBin || "agy";
+    const agyBin = resolveAccountAgyBin(account, defaultAgyBin);
     const watchScript = this.config?.paths?.watchScript;
     const cwd = this.config?.rootDir || process.cwd();
     if (!watchScript) {
@@ -85,14 +101,23 @@ export class RemoteStreamWatcher {
       args.push("--resume");
     }
 
-    const child = this.spawnImpl(pythonBin, args, {
+    const spawnSpec = buildAccountSpawnSpec({
+      account,
+      command: pythonBin,
+      args,
+      defaultAgyBin,
+    });
+
+    const child = this.spawnImpl(spawnSpec.command, spawnSpec.args, {
       stdio: ["ignore", "pipe", "pipe"],
+      ...(spawnSpec.env ? { env: spawnSpec.env } : {}),
     });
 
     const entry = {
       agentSessionId,
       conversationId,
       issueIdentifier,
+      accountId: account?.id || null,
       child,
       lastStatusText: "",
       lastStatusAt: 0,
@@ -387,11 +412,23 @@ export class RemoteStreamWatcher {
       if (Number.isFinite(updatedMs) && now - updatedMs > maxAgeMs) {
         continue;
       }
+      let account = null;
+      if (session.accountId && typeof this.resolveAccountFn === "function") {
+        try {
+          account = this.resolveAccountFn(session.accountId);
+        } catch (err) {
+          this.logger.warn?.(
+            `[watcher] Skipping restore for session=${session.linearSessionId}: ${err.message}`
+          );
+          continue;
+        }
+      }
       if (
         this.start({
           agentSessionId: session.linearSessionId,
           conversationId: session.agyConversationId,
           issueIdentifier: session.issueIdentifier || "",
+          account,
         })
       ) {
         started += 1;

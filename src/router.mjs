@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { buildAccountSpawnSpec, hasAnyRemoteProject } from "./accounts.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -153,10 +154,11 @@ export async function routeWithLlmAgent({
   agyBin = "agy",
   routerModel = "gemini-3.8-flash-low",
   routerTimeoutMs = 90_000,
+  account = null,
   execFileImpl = execFileAsync,
 }) {
   const prompt = buildRoutingPrompt({ issueContext, promptContext, projectsConfig });
-  const args = [
+  const rawArgs = [
     "-p",
     prompt,
     "--output-format",
@@ -168,9 +170,19 @@ export async function routeWithLlmAgent({
     ROUTING_JSON_SCHEMA,
   ];
 
-  const { stdout } = await execFileImpl(agyBin, args, {
+  const spawnSpec = account
+    ? buildAccountSpawnSpec({
+        account,
+        command: buildAccountSpawnSpec({ account, command: agyBin, defaultAgyBin: agyBin }).agyBin,
+        args: rawArgs,
+        defaultAgyBin: agyBin,
+      })
+    : { command: agyBin, args: rawArgs, env: undefined };
+
+  const { stdout } = await execFileImpl(spawnSpec.command, spawnSpec.args, {
     timeout: routerTimeoutMs,
     maxBuffer: 2 * 1024 * 1024,
+    ...(spawnSpec.env ? { env: spawnSpec.env } : {}),
   });
 
   const decision = extractStructuredResult(stdout);
@@ -190,11 +202,11 @@ export async function routeWithLlmAgent({
   }
 
   const matched = projects.find((p) => p.key === decision.projectKey);
-  if (matched && matched.remoteProject) {
+  if (matched && hasAnyRemoteProject(matched, projectsConfig)) {
     return {
       action: "dispatch",
       project: matched,
-      remoteProject: matched.remoteProject,
+      remoteProject: matched.remoteProject || "",
       matchedBy: "llm",
       clarifyingQuestion: null,
       reason: decision.reason || `Routed by LLM to ${matched.key}`,
@@ -238,6 +250,7 @@ export async function routeIssue({
   projectsConfig,
   routerConfig = { mode: "hybrid", model: "gemini-3.8-flash-low", timeoutMs: 90_000 },
   agyBin = "agy",
+  account = null,
   execFileImpl = execFileAsync,
 }) {
   const deterministic = matchProjectDeterministically(issueContext, projectsConfig);
@@ -261,6 +274,7 @@ export async function routeIssue({
         agyBin,
         routerModel: routerConfig.model || "gemini-3.8-flash-low",
         routerTimeoutMs: routerConfig.timeoutMs || 90_000,
+        account,
         execFileImpl,
       });
     } catch (err) {

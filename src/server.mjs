@@ -1,4 +1,5 @@
 import http from "node:http";
+import { AccountPool } from "./accounts.mjs";
 import { getProjectsConfig } from "./config.mjs";
 import {
   buildAuthorizeUrl,
@@ -84,23 +85,44 @@ export function createBridgeServer({
   }),
   linearClient = new LinearClient({ tokenManager }),
   launcher = new RemoteAgentLauncher({ config }),
-  watcher = new RemoteStreamWatcher({
-    config,
-    linearClient,
-    sessionStore,
-    logger,
-  }),
-  dispatcher = new EventDispatcher({
-    config,
-    linearClient,
-    sessionStore,
-    launcher,
-    watcher,
-    logger,
-  }),
+  accountPool = null,
+  watcher = null,
+  dispatcher = null,
   stateStore = new OAuthStateStore(),
   exchangeCodeFn = exchangeAuthorizationCode,
 }) {
+  const resolvedAccountPool =
+    accountPool ||
+    new AccountPool({
+      config,
+      logger,
+    });
+  watcher =
+    watcher ||
+    new RemoteStreamWatcher({
+      config,
+      linearClient,
+      sessionStore,
+      resolveAccountFn: (accountId) => resolvedAccountPool.resolveSessionAccount(accountId),
+      logger,
+    });
+  if (!accountPool && !resolvedAccountPool.getActiveCountByAccountFn) {
+    resolvedAccountPool.getActiveCountByAccountFn = (accountId) =>
+      typeof watcher?.activeCountByAccount === "function"
+        ? watcher.activeCountByAccount(accountId)
+        : 0;
+  }
+  dispatcher =
+    dispatcher ||
+    new EventDispatcher({
+      config,
+      linearClient,
+      sessionStore,
+      launcher,
+      watcher,
+      accountPool: resolvedAccountPool,
+      logger,
+    });
   const seenGithubDeliveries = new Set();
 
   const server = http.createServer(async (req, res) => {
@@ -108,6 +130,10 @@ export function createBridgeServer({
       const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
 
       if (req.method === "GET" && url.pathname === "/health") {
+        const projectsConfig = getProjectsConfig(config);
+        const accountsSummary = resolvedAccountPool.isMultiAccountEnabled()
+          ? await resolvedAccountPool.getPoolSummary({ probeQuotas: false, projectsConfig })
+          : [];
         sendJson(res, 200, {
           ok: true,
           authConfigured: Boolean(config.linear.clientId && config.linear.clientSecret),
@@ -115,8 +141,9 @@ export function createBridgeServer({
           githubWebhookConfigured: Boolean(config.github?.webhookSecret),
           hasToken: Boolean(await tokenManager.hasToken()),
           sessionsCount: sessionStore.count(),
-          projectsCount: getProjectsConfig(config).projects.length,
+          projectsCount: projectsConfig.projects.length,
           activeWatchers: watcher.activeCount(),
+          ...(accountsSummary.length > 0 ? { accounts: accountsSummary } : {}),
         });
         return;
       }

@@ -40,6 +40,7 @@ flowchart LR
 - **Linear native prompt & branch conventions**: Forwards Linear's `Suggested branch name`, `guidance`, `parent` issue, and `promptContext` without duplicate description bloat so GitHub PRs auto-link cleanly back to Linear.
 - **Per-repo `WORKFLOW.md` policy-as-code**: Loads `WORKFLOW.md` from a local checkout or via `gh api` (with TTL caching) to inject repo rules and override `mode`, `ciAutoFix`, `reviewAutoResume`, and `maxCiFixRounds`.
 - **Live progress, PR attachment & stop signal**: Streams live cloud tool actions via a read-only PTY watcher (`watch_remote_agent.py`), attaches opened PR URLs to Linear `externalUrls`, and handles Linear `stop` signals (`cancel_remote_agent.py` + `409` callback lockout).
+- **Multi-account quota pool (optional)**: Pool multiple Google/Antigravity accounts behind one Linear Agent, one Cloudflare Edge Worker + D1, and one GitHub webhook via isolated `$HOME` directories (`config/accounts.json`), with quota-aware scheduling, automatic failover on launch quota/auth errors, strict per-session account affinity across follow-ups / CI / PR reviews / stop, and inline `[account: <id>]` overrides.
 - **GitHub CI & Review closed loop (`POST /webhooks/github`)**: Automatically resumes the same cloud `--conversation` on CI failures or non-bot PR review comments, with `head_sha` deduplication and round circuit breakers.
 
 ---
@@ -202,6 +203,55 @@ If you prefer running everything inside a single local Node.js process without C
 
 ---
 
+## Multi-Account Pool (Optional)
+
+Run multiple Google/Antigravity accounts behind a **single** Linear Agent (`@Antigravity`), **single** Cloudflare Edge Worker + D1, and **single** GitHub webhook. When `config/accounts.json` is absent, the bridge stays 100% single-account with zero behavior changes.
+
+### How It Works
+
+- **Isolated credential directories**: Each pooled account uses its own `homeDir` (e.g. `~/.agy-accounts/acc2`), keeping `~/.gemini` OAuth tokens and local conversation state completely isolated without needing extra Linux users (cross-user `linuxUser` via non-interactive `sudo -n -u` is also supported).
+- **Per-account Remote Project UUIDs**: Each project in `config/projects.json` can declare a `remoteProjects` map (`{ "ezios": "<uuid>", "acc2": "<uuid>" }`) alongside the legacy `remoteProject` (which stays scoped to `defaultAccount` so single-account repos never leak to unauthorized accounts).
+- **Quota-aware scheduling + 1x failover**: New sessions pick the eligible account with the healthiest remaining quota (`5h` + `weekly` for the requested `gemini` or `claude` model group), lowest active concurrency, and least-recent dispatch. If launch hits a quota/rate-limit/auth error, the Runner automatically retries once on the next eligible account.
+- **Strict session affinity**: Once a cloud session starts, its `accountId` is persisted in D1 / `SessionStore` (zero schema migration required). Every follow-up prompt, live PTY watcher restore, GitHub CI/PR review auto-resume, and Linear `stop` cancel stays pinned to the owning account.
+- **Manual overrides**: Pin a specific account via issue/comment text (`[account: acc2]` or `--account acc2`), a Linear label (`account:acc2`), or project-level `preferredAccount` in `config/projects.json`.
+
+### Onboarding a New Account (~5 Minutes)
+
+1. **Create an isolated `HOME` and sign in once with `agy`**:
+   ```bash
+   mkdir -p ~/.agy-accounts/acc2
+   HOME=~/.agy-accounts/acc2 ~/.local/bin/agy
+   # Complete Google OAuth sign-in, authorize GitHub in Antigravity Cloud if needed, then /exit
+   ```
+2. **Register the account in `config/accounts.json`** (see [config/accounts.example.json](config/accounts.example.json)):
+   ```bash
+   cp config/accounts.example.json config/accounts.json
+   # Add your account entries (id, email, homeDir, maxConcurrent, optional projects allowlist)
+   ```
+3. **Provision Remote Projects & sync cloud `env-setup.sh` into `config/projects.json`**:
+   ```bash
+   # Auto-create/resolve Remote Projects for acc2 and write projects[].remoteProjects.acc2
+   python3 scripts/provision_remote_projects.py \
+     --account acc2 \
+     --home-dir ~/.agy-accounts/acc2 \
+     --projects-file config/projects.json \
+     --write-projects
+
+   # Optional: sync canonical cloud env-setup.sh for acc2's Remote Projects
+   python3 scripts/sync_remote_env_setup.py \
+     --account acc2 \
+     --home-dir ~/.agy-accounts/acc2 \
+     --projects-file config/projects.json \
+     --apply
+   ```
+4. **Verify pool status & quotas** (hot-reloads without restarting the Runner):
+   ```bash
+   npm run accounts-status
+   npm run route-test -- --project jianghu --title "Verify multi-account routing"
+   ```
+
+---
+
 ## Per-Repository `WORKFLOW.md`
 
 Place an optional `WORKFLOW.md` file in the root of any target repository (or customize `workflowPath` / `localPath` in `config/projects.json`) to inject repository-specific instructions and override execution policy:
@@ -239,6 +289,9 @@ See [.env.example](.env.example) for the full template:
 | `ROUTER_MODEL` | `gemini-3.8-flash-low` | Runner / Local Server | Model used by stateless fallback router |
 | `AGY_REMOTE_MODE` | `accept-edits` | Runner / Local Server | Default `agy --remote-agent --mode` unless overridden by project or `WORKFLOW.md` |
 | `AGY_BIN` | `agy` | Runner / Local Server | Path or binary name for Antigravity CLI |
+| `ACCOUNTS_CONFIG_FILE` | `config/accounts.json` | Runner / Local Server | Optional multi-account pool config; omit to stay in single-account mode |
+| `ACCOUNT_QUOTA_CACHE_TTL_MS` | `60000` | Runner / Local Server | Cache TTL (ms) for per-account `agy usage --json` / external quota snapshots |
+| `MODEL_QUOTAS_API_URL` / `MODEL_QUOTAS_FILE` | — | Runner / Local Server | Optional external quota feed (e.g. VibLab Dash `model-quotas.json`) overriding CLI polling |
 | `WATCHER_ENABLED` | `true` | Runner / Local Server | Enable read-only PTY live stream watcher alongside HTTPS callbacks |
 | `WORKFLOW_FETCH_ENABLED` | `true` | Runner / Local Server | Load per-repo `WORKFLOW.md` locally or via `gh api` (`WORKFLOW_CACHE_TTL_MS=300000`) |
 | `GITHUB_WEBHOOK_SECRET` | — | Edge / Local Server | HMAC-SHA256 secret for `POST /webhooks/github` |
@@ -257,6 +310,9 @@ npm test
 
 # Dry-run issue routing without spawning a remote session
 npm run route-test -- --team ENG --project backend-app --title "Fix webhook timeout"
+
+# Inspect multi-account pool eligibility & live quota status
+npm run accounts-status
 
 # Check Edge or local health
 curl -s <YOUR_EDGE_URL>/health

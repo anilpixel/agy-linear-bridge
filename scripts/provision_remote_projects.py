@@ -558,35 +558,132 @@ def create_remote_project(
         shutil.rmtree(parent_tmp, ignore_errors=True)
 
 
+def apply_isolated_home(home_dir: str, agy_bin: str) -> str:
+    """Apply isolated HOME/XDG env vars and resolve real agy binary path when overriding HOME."""
+    clean_home = str(Path(home_dir).expanduser()) if home_dir else ""
+    if not clean_home:
+        return agy_bin
+    original_home = os.environ.get("HOME", "")
+    resolved_bin = agy_bin
+    if agy_bin in ("agy", "/usr/local/bin/agy"):
+        acct_bin = Path(clean_home) / ".local" / "bin" / "agy"
+        orig_bin = Path(original_home) / ".local" / "bin" / "agy" if original_home else None
+        if acct_bin.is_file():
+            resolved_bin = str(acct_bin)
+        elif orig_bin and orig_bin.is_file():
+            resolved_bin = str(orig_bin)
+    os.environ["HOME"] = clean_home
+    os.environ["XDG_CONFIG_HOME"] = str(Path(clean_home) / ".config")
+    os.environ["XDG_DATA_HOME"] = str(Path(clean_home) / ".local" / "share")
+    os.environ["XDG_CACHE_HOME"] = str(Path(clean_home) / ".cache")
+    os.environ["XDG_STATE_HOME"] = str(Path(clean_home) / ".local" / "state")
+    os.environ.setdefault("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+    return resolved_bin
+
+
+def build_specs_from_projects_file(
+    projects_file: str | Path,
+    only: list[str] | None = None,
+    skip: list[str] | None = None,
+) -> list[dict]:
+    """Build provisioning specs from config/projects.json for remote GitHub-backed projects."""
+    raw = json.loads(Path(projects_file).read_text(encoding="utf-8"))
+    default_exec = str(raw.get("defaultExecution") or "remote").strip().lower()
+    only_set = {k.strip().lower() for k in (only or []) if k.strip()}
+    skip_set = {k.strip().lower() for k in (skip or []) if k.strip()}
+    specs: list[dict] = []
+    for proj in raw.get("projects") or []:
+        if not isinstance(proj, dict):
+            continue
+        key = str(proj.get("key") or "").strip()
+        repo = str(proj.get("githubRepo") or "").strip()
+        execution = str(proj.get("execution") or default_exec or "remote").strip().lower()
+        if not key or not repo or execution == "local":
+            continue
+        if only_set and key.lower() not in only_set:
+            continue
+        if key.lower() in skip_set:
+            continue
+        specs.append({"key": key, "name": key, "repo": repo})
+    return specs
+
+
+def merge_results_into_projects_file(
+    projects_file: str | Path,
+    account_id: str,
+    results: list[dict],
+) -> int:
+    """Atomically write provisioned remote project UUIDs into projects[].remoteProjects[account_id]."""
+    path = Path(projects_file)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    by_key = {str(r.get("key") or r.get("name") or "").strip(): r for r in results if r.get("id")}
+    updated = 0
+    for proj in raw.get("projects") or []:
+        if not isinstance(proj, dict):
+            continue
+        key = str(proj.get("key") or "").strip()
+        hit = by_key.get(key)
+        if not hit:
+            continue
+        remote_map = proj.get("remoteProjects")
+        if not isinstance(remote_map, dict):
+            remote_map = {}
+            proj["remoteProjects"] = remote_map
+        if remote_map.get(account_id) != hit["id"]:
+            remote_map[account_id] = hit["id"]
+            updated += 1
+    tmp_path = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+    return updated
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Provision Antigravity Remote Projects linked to GitHub repositories"
     )
     parser.add_argument("--agy-bin", default="agy")
+    parser.add_argument("--home-dir", default="", help="Isolated HOME directory for a pool account")
+    parser.add_argument("--account", default="", help="Account ID in config/accounts.json (for --write-projects)")
+    parser.add_argument("--projects-file", default="", help="Optional config/projects.json to derive specs and/or write remoteProjects[account]")
+    parser.add_argument("--only", default="", help="Comma-separated project keys to include (with --projects-file)")
+    parser.add_argument("--skip", default="", help="Comma-separated project keys to exclude (with --projects-file)")
+    parser.add_argument("--write-projects", action="store_true", help="Write resolved UUIDs into projects[].remoteProjects[<account>]")
     parser.add_argument("--spec", default="", help="JSON array of {name, repo} objects")
     parser.add_argument("--spec-file", default="", help="Path to JSON array file")
     parser.add_argument("--dry-run", action="store_true", help="Only probe existing projects without creating")
     args = parser.parse_args()
 
+    if args.write_projects and (not args.projects_file or not args.account):
+        raise SystemExit("--write-projects requires both --projects-file and --account")
+
+    agy_bin = apply_isolated_home(args.home_dir, args.agy_bin)
+
     if args.spec_file:
         specs = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
     elif args.spec:
         specs = json.loads(args.spec)
+    elif args.projects_file:
+        only = [k.strip() for k in args.only.split(",") if k.strip()] if args.only else []
+        skip = [k.strip() for k in args.skip.split(",") if k.strip()] if args.skip else []
+        specs = build_specs_from_projects_file(args.projects_file, only=only, skip=skip)
     else:
-        raise SystemExit("Either --spec or --spec-file is required")
+        raise SystemExit("One of --spec, --spec-file, or --projects-file is required")
 
     results = []
     for item in specs:
+        key = str(item.get("key") or item["name"]).strip()
         name = str(item["name"]).strip()
         repo = str(item["repo"]).strip()
         if args.dry_run:
             tmp = tempfile.mkdtemp(prefix="agy-dry-")
             try:
-                existing_id = probe_remote_project(args.agy_bin, name, tmp)
+                existing_id = probe_remote_project(agy_bin, name, tmp)
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
             results.append(
                 {
+                    "key": key,
                     "name": name,
                     "id": existing_id,
                     "githubRepo": repo,
@@ -594,9 +691,18 @@ def main() -> int:
                 }
             )
         else:
-            res = create_remote_project(args.agy_bin, name, repo)
+            res = create_remote_project(agy_bin, name, repo)
+            res["key"] = key
             print(f"[provision] {res['name']} -> {res['id']} ({res['status']})", file=sys.stderr, flush=True)
             results.append(res)
+
+    if args.write_projects and not args.dry_run:
+        updated_count = merge_results_into_projects_file(args.projects_file, args.account.strip(), results)
+        print(
+            f"[provision] Updated {updated_count} remoteProjects[{args.account.strip()}] entry(ies) in {args.projects_file}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     print(json.dumps(results, indent=2, ensure_ascii=False))
     return 0

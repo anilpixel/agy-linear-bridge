@@ -25,6 +25,7 @@
     "edge:seed": "node src/cli.mjs edge-seed",
     "test": "node --test src/__tests__/*.test.mjs",
     "verify-identity": "node src/cli.mjs verify-identity",
+    "accounts-status": "node src/cli.mjs accounts-status",
     "route-test": "node src/cli.mjs route-test",
     "setup:tunnel": "bash scripts/setup-tunnel.sh",
     "setup:linear": "bash scripts/setup-linear-agent.sh"
