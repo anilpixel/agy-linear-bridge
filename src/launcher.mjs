@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { buildAccountSpawnSpec, resolveAccountAgyBin } from "./accounts.mjs";
 import { isLinearThreadPlaceholder } from "./webhook.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -314,46 +315,72 @@ export class RemoteAgentLauncher {
     this.semaphore = new Semaphore(config.launcher.maxConcurrentLaunches);
   }
 
-  async launchNew({ remoteProject, mode, model = "", effort = "", issueIdentifier, prompt }) {
+  async launchNew({
+    remoteProject,
+    mode,
+    model = "",
+    effort = "",
+    account = null,
+    issueIdentifier,
+    prompt,
+  }) {
     return this._runLauncher({
       remoteProject,
       mode: mode || this.config.launcher.remoteMode,
       model,
       effort,
+      account,
       tag: issueIdentifier || "dispatch",
       prompt,
     });
   }
 
-  async resume({ conversationId, mode, model = "", effort = "", issueIdentifier, prompt }) {
+  async resume({
+    conversationId,
+    mode,
+    model = "",
+    effort = "",
+    account = null,
+    issueIdentifier,
+    prompt,
+  }) {
     return this._runLauncher({
       conversationId,
       mode: mode || this.config.launcher.remoteMode,
       model,
       effort,
+      account,
       tag: issueIdentifier || "resume",
       prompt,
     });
   }
 
-  async cancel({ conversationId }) {
+  async cancel({ conversationId, account = null }) {
     const cancelScript = this.config?.paths?.cancelScript;
     if (!conversationId || !cancelScript) {
       return { ok: false, error: "Missing conversationId or cancelScript" };
     }
-    const args = [
+    const agyBin = resolveAccountAgyBin(account, this.config.launcher.agyBin);
+    const baseArgs = [
       cancelScript,
       "--agy-bin",
-      this.config.launcher.agyBin,
+      agyBin,
       "--conversation",
       conversationId,
       "--cwd",
       this.config.rootDir || process.cwd(),
     ];
+    const spawnSpec = buildAccountSpawnSpec({
+      account,
+      command: this.config.launcher.pythonBin,
+      args: baseArgs,
+      defaultAgyBin: this.config.launcher.agyBin,
+    });
     try {
-      const res = await this.execFileImpl(this.config.launcher.pythonBin, args, {
+      const res = await this.execFileImpl(spawnSpec.command, spawnSpec.args, {
         timeout: 60_000,
         maxBuffer: 1024 * 1024,
+        ...(spawnSpec.env ? { env: spawnSpec.env } : {}),
       });
       const lines = String(res?.stdout || "")
         .trim()
@@ -378,7 +405,16 @@ export class RemoteAgentLauncher {
     }
   }
 
-  async _runLauncher({ remoteProject = "", conversationId = "", mode, model = "", effort = "", tag, prompt }) {
+  async _runLauncher({
+    remoteProject = "",
+    conversationId = "",
+    mode,
+    model = "",
+    effort = "",
+    account = null,
+    tag,
+    prompt,
+  }) {
     return this.semaphore.run(async () => {
       const logsDir = this.config.paths.logsDir;
       fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
@@ -388,12 +424,16 @@ export class RemoteAgentLauncher {
       const promptFile = path.join(logsDir, `prompt-${safeTag}-${stamp}.txt`);
       const logFile = path.join(logsDir, `agy-${safeTag}-${stamp}.log`);
 
-      fs.writeFileSync(promptFile, prompt, { encoding: "utf8", mode: 0o600 });
+      // When switching to a different Linux user via sudo, promptFile must remain readable by that user;
+      // otherwise keep restrictive 0o600 permissions.
+      const promptMode = account?.linuxUser ? 0o644 : 0o600;
+      fs.writeFileSync(promptFile, prompt, { encoding: "utf8", mode: promptMode });
 
+      const agyBin = resolveAccountAgyBin(account, this.config.launcher.agyBin);
       const args = [
         this.config.paths.launchScript,
         "--agy-bin",
-        this.config.launcher.agyBin,
+        agyBin,
         "--prompt-file",
         promptFile,
         "--log-file",
@@ -421,12 +461,20 @@ export class RemoteAgentLauncher {
         args.push("--wait-idle");
       }
 
+      const spawnSpec = buildAccountSpawnSpec({
+        account,
+        command: this.config.launcher.pythonBin,
+        args,
+        defaultAgyBin: this.config.launcher.agyBin,
+      });
+
       try {
         let stdoutText = "";
         try {
-          const res = await this.execFileImpl(this.config.launcher.pythonBin, args, {
+          const res = await this.execFileImpl(spawnSpec.command, spawnSpec.args, {
             timeout: 420_000,
             maxBuffer: 4 * 1024 * 1024,
+            ...(spawnSpec.env ? { env: spawnSpec.env } : {}),
           });
           stdoutText = String(res?.stdout || "");
         } catch (execErr) {

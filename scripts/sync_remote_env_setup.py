@@ -26,7 +26,7 @@ from launch_remote_agent import (
     SEND_MSG_RE,
     strip_ansi,
 )
-from provision_remote_projects import PtySession, read_log_safe
+from provision_remote_projects import PtySession, apply_isolated_home, read_log_safe
 from watch_remote_agent import extract_snapshot
 
 KIT_FILE_ID = "148doZXf-0vKsyb_J5iVc0Fu5VOycsiVn"
@@ -42,12 +42,14 @@ def load_target_projects(
     projects_file: str | Path,
     only: list[str] | None = None,
     skip: list[str] | None = None,
+    account: str = "",
 ) -> list[dict]:
-    """Load remote-capable projects from config/projects.json filtered by --only / --skip."""
+    """Load remote-capable projects from config/projects.json filtered by --only / --skip / --account."""
     raw = json.loads(Path(projects_file).read_text(encoding="utf-8"))
     default_exec = str(raw.get("defaultExecution") or "remote").strip().lower()
     only_set = {k.strip().lower() for k in (only or []) if k.strip()}
     skip_set = {k.strip().lower() for k in (skip or []) if k.strip()}
+    clean_account = str(account or "").strip()
 
     targets: list[dict] = []
     for proj in raw.get("projects") or []:
@@ -62,7 +64,11 @@ def load_target_projects(
         if key_l in skip_set:
             continue
         execution = str(proj.get("execution") or default_exec or "remote").strip().lower()
-        remote_project = str(proj.get("remoteProject") or "").strip()
+        remote_map = proj.get("remoteProjects") if isinstance(proj.get("remoteProjects"), dict) else {}
+        if clean_account:
+            remote_project = str(remote_map.get(clean_account) or "").strip()
+        else:
+            remote_project = str(proj.get("remoteProject") or "").strip()
         if execution == "local" or not remote_project:
             continue
         targets.append(
@@ -465,6 +471,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to canonical thin env-setup.sh template",
     )
     parser.add_argument("--agy-bin", default="agy", help="Path or name of agy binary")
+    parser.add_argument("--account", default="", help="Account ID to resolve remoteProjects[<account>] from projects.json")
+    parser.add_argument("--home-dir", default="", help="Isolated HOME directory for the target pool account")
     parser.add_argument("--only", default="", help="Comma-separated list of project keys to include")
     parser.add_argument("--skip", default="", help="Comma-separated list of project keys to exclude")
     parser.add_argument(
@@ -495,9 +503,11 @@ def main(argv: list[str] | None = None) -> int:
     template_bytes = template_path.read_bytes()
     template_sha256 = sha256_bytes(template_bytes)
 
+    agy_bin = apply_isolated_home(args.home_dir, args.agy_bin)
+
     only = [k.strip() for k in args.only.split(",") if k.strip()] if args.only else []
     skip = [k.strip() for k in args.skip.split(",") if k.strip()] if args.skip else []
-    projects = load_target_projects(args.projects_file, only=only, skip=skip)
+    projects = load_target_projects(args.projects_file, only=only, skip=skip, account=args.account)
     if not projects:
         raise SystemExit("No matching remote projects found.")
 
@@ -512,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.mode,
                 template_bytes=template_bytes,
                 template_sha256=template_sha256,
-                agy_bin=args.agy_bin,
+                agy_bin=agy_bin,
                 cwd=args.cwd,
                 timeout=args.timeout,
                 effort=args.effort,

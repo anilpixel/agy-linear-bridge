@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { loadConfig } from "./config.mjs";
+import { AccountPool } from "./accounts.mjs";
+import { getAccountsConfig, getProjectsConfig, loadConfig } from "./config.mjs";
 import { LinearTokenManager } from "./linear-auth.mjs";
 import { LinearClient } from "./linear-client.mjs";
 import { routeIssue } from "./router.mjs";
@@ -150,15 +151,92 @@ async function cmdRouteTest(config, restArgs) {
     };
   }
 
+  const projectsConfig = getProjectsConfig(config);
+  const accountPool = new AccountPool({ config });
   const decision = await routeIssue({
     issueContext,
     promptContext,
-    projectsConfig: config.projectsConfig,
+    projectsConfig,
     routerConfig: config.router,
     agyBin: config.launcher.agyBin,
   });
 
+  if (decision.action === "dispatch" && decision.project && accountPool.isMultiAccountEnabled()) {
+    try {
+      const pick = await accountPool.selectAccount({
+        project: decision.project,
+        projectsConfig,
+        modelGroup: typeof flags["model-group"] === "string" ? flags["model-group"] : "gemini",
+        overrideAccountId: typeof flags.account === "string" ? flags.account : "",
+        dryRun: true,
+      });
+      decision.selectedAccount = pick.account
+        ? {
+            id: pick.account.id,
+            email: pick.account.email || null,
+            label: pick.account.label,
+            reason: pick.reason,
+          }
+        : null;
+      decision.remoteProject = pick.remoteProject;
+    } catch (err) {
+      decision.accountSelectionError = err.message;
+    }
+  }
+
   console.log(JSON.stringify(decision, null, 2));
+}
+
+async function cmdAccountsStatus(config, restArgs) {
+  const flags = parseFlags(restArgs);
+  const modelGroup =
+    typeof flags["model-group"] === "string" && flags["model-group"].trim()
+      ? flags["model-group"].trim().toLowerCase()
+      : "gemini";
+  const projectsConfig = getProjectsConfig(config);
+  const accountsConfig = getAccountsConfig(config);
+  const pool = new AccountPool({ config });
+
+  const accounts = await pool.getPoolSummary({
+    modelGroup,
+    probeQuotas: true,
+    projectsConfig,
+  });
+
+  const payload = {
+    multiAccountEnabled: pool.isMultiAccountEnabled(),
+    accountsFile: config.paths.accountsFile,
+    defaultAccount: accountsConfig.defaultAccount || null,
+    strategy: accountsConfig.strategy,
+    modelGroup,
+    accounts,
+  };
+
+  if (flags.json) {
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+
+  if (!payload.multiAccountEnabled) {
+    console.log(
+      `Multi-account pool is not configured (${config.paths.accountsFile} not found). Running in single-account mode.`
+    );
+    return;
+  }
+
+  console.log(
+    `Multi-account pool (${accounts.length} account(s), strategy=${payload.strategy}, default=${payload.defaultAccount || "-"}, group=${modelGroup}):`
+  );
+  for (const acc of accounts) {
+    const status = !acc.enabled ? "disabled" : acc.exhausted ? "EXHAUSTED" : "ready";
+    const quota =
+      acc.pct5h !== null || acc.pctWeekly !== null
+        ? `5h=${acc.pct5h ?? "?"}% weekly=${acc.pctWeekly ?? "?"}% (${acc.quotaSource || "?"})`
+        : `quota=n/a`;
+    console.log(
+      `  - ${acc.id} [${status}] ${acc.email || acc.label} | projects=${acc.eligibleProjectsCount} | ${quota}`
+    );
+  }
 }
 
 function printHelp() {
@@ -169,7 +247,8 @@ Commands:
   edge-seed        Migrate local data/tokens.json & data/sessions.json into Cloudflare D1
   serve            Start standalone all-in-one local HTTP webhook & OAuth server
   verify-identity  Verify persisted Linear actor=app identity
-  route-test       Test deterministic/LLM routing (--project, --team, --title, --description, --file)
+  accounts-status  Inspect configured multi-account pool and live quota scores (--json, --model-group)
+  route-test       Test deterministic/LLM routing (--project, --team, --title, --description, --account, --file)
 `);
 }
 
@@ -191,6 +270,10 @@ async function main() {
   }
   if (command === "verify-identity") {
     await cmdVerifyIdentity(config);
+    return;
+  }
+  if (command === "accounts-status") {
+    await cmdAccountsStatus(config, rest);
     return;
   }
   if (command === "route-test") {

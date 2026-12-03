@@ -1,3 +1,9 @@
+import {
+  AccountPool,
+  inferModelGroup,
+  isFailoverEligibleLaunchError,
+  parseAccountDirective,
+} from "./accounts.mjs";
 import { getProjectsConfig } from "./config.mjs";
 import { buildReviewGroupKey, mergeExternalUrls } from "./github-webhook.mjs";
 import {
@@ -31,6 +37,7 @@ export class EventDispatcher {
     watcher = null,
     workflowLoader = null,
     memoryClient = null,
+    accountPool = null,
     routeIssueFn = routeIssue,
     logger = console,
   }) {
@@ -41,6 +48,16 @@ export class EventDispatcher {
     this.watcher = watcher;
     this.workflowLoader = workflowLoader || new WorkflowLoader({ config, logger });
     this.memoryClient = memoryClient || new HindsightMemoryClient({ config, logger });
+    this.accountPool =
+      accountPool ||
+      new AccountPool({
+        config,
+        logger,
+        getActiveCountByAccountFn: (accountId) =>
+          typeof this.watcher?.activeCountByAccount === "function"
+            ? this.watcher.activeCountByAccount(accountId)
+            : 0,
+      });
     this.routeIssueFn = routeIssueFn;
     this.logger = logger;
     this.queue = new KeyedQueue();
@@ -134,10 +151,21 @@ export class EventDispatcher {
       !alreadyCancelledConv &&
       typeof this.launcher?.cancel === "function"
     ) {
+      let cancelAccount = null;
+      if (existing.accountId) {
+        try {
+          cancelAccount = this.accountPool.resolveSessionAccount(existing.accountId);
+        } catch (err) {
+          this.logger.warn?.(
+            `[dispatcher] Cancel account lookup warning session=${agentSessionId}: ${err.message}`
+          );
+        }
+      }
       try {
         cancelResult = await this.launcher.cancel({
           conversationId: existing.agyConversationId,
           issueIdentifier: issueIdentifier || agentSessionId,
+          ...(cancelAccount ? { account: cancelAccount } : {}),
         });
       } catch (err) {
         this.logger.warn?.(
@@ -212,22 +240,26 @@ export class EventDispatcher {
       isResume: true,
     });
 
+    const sessionAccount = this.accountPool.resolveSessionAccount(existing.accountId);
+
     this.watcher?.stop(agentSessionId);
     const launchResult = await this.launcher.resume({
       conversationId: existing.agyConversationId,
       mode: existing.resolvedMode || this.config.launcher.remoteMode,
       ...(modelChoice.model ? { model: modelChoice.model } : {}),
       ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
+      ...(sessionAccount ? { account: sessionAccount } : {}),
       issueIdentifier: issueIdentifier || agentSessionId,
       prompt,
     });
 
     const convId = launchResult.conversationId || existing.agyConversationId;
     this.logger.log?.(
-      `[dispatcher] Resumed remote session agentSession=${agentSessionId} issue=${issueIdentifier || "-"} agyConversation=${convId || "-"}`
+      `[dispatcher] Resumed remote session agentSession=${agentSessionId} issue=${issueIdentifier || "-"} account=${sessionAccount?.id || "default"} agyConversation=${convId || "-"}`
     );
     this.sessionStore.upsert(agentSessionId, {
       agyConversationId: convId,
+      ...(sessionAccount ? { accountId: sessionAccount.id, accountEmail: sessionAccount.email || null } : {}),
       ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
       ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
       ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
@@ -242,9 +274,12 @@ export class EventDispatcher {
           type: "response",
           body: [
             `✅ Forwarded follow-up to cloud Remote Agent session.`,
+            sessionAccount ? `- Account: \`${sessionAccount.id}\`` : null,
             `- Resume command: \`agy --remote-agent --conversation=${convId}\``,
             `- Further updates will be posted directly on the issue.`,
-          ].join("\n"),
+          ]
+            .filter(Boolean)
+            .join("\n"),
         },
       });
     }
@@ -255,6 +290,7 @@ export class EventDispatcher {
         conversationId: convId,
         issueIdentifier,
         isResume: true,
+        ...(sessionAccount ? { account: sessionAccount } : {}),
       });
     }
   }
@@ -263,6 +299,9 @@ export class EventDispatcher {
     const { agentSessionId } = event;
     const projectsConfig = getProjectsConfig(this.config);
     const issueContext = await this._resolveIssueContext(event);
+    const routerAccount = this.accountPool.isMultiAccountEnabled()
+      ? await this.accountPool.selectHealthiestAccount("gemini")
+      : null;
     const decision = await this.routeIssueFn({
       issueContext,
       promptContext: [event.promptContext, event.promptBody, event.comment?.body]
@@ -271,6 +310,7 @@ export class EventDispatcher {
       projectsConfig,
       routerConfig: this.config.router,
       agyBin: this.config.launcher.agyBin,
+      ...(routerAccount ? { account: routerAccount } : {}),
     });
 
     this.logger.log?.(
@@ -294,12 +334,13 @@ export class EventDispatcher {
       return;
     }
 
-    const remoteProject =
+    const multiAccountActive = this.accountPool.isMultiAccountEnabled();
+    const fallbackRemoteProject =
       decision.remoteProject ||
       decision.project?.remoteProject ||
       projectsConfig.defaultRemoteProject;
 
-    if (!remoteProject) {
+    if (!multiAccountActive && !fallbackRemoteProject) {
       throw new Error(
         `No target Remote Project configured for matched route (${decision.project?.name || decision.project?.key || "unknown"})`
       );
@@ -360,8 +401,8 @@ export class EventDispatcher {
         issueId: issueContext?.id || event.issue?.id || null,
         issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
         projectKey: decision.project?.key || "default",
-        projectName: decision.project?.name || remoteProject,
-        remoteProject,
+        projectName: decision.project?.name || fallbackRemoteProject,
+        remoteProject: fallbackRemoteProject,
         githubRepo: decision.project?.githubRepo || null,
         ...(suggestedBranchName ? { suggestedBranchName } : {}),
         status: "stopped",
@@ -389,18 +430,82 @@ export class EventDispatcher {
       isResume: false,
     });
 
-    const launchResult = await this.launcher.launchNew({
-      remoteProject,
-      mode: resolvedMode,
-      ...(modelChoice.model ? { model: modelChoice.model } : {}),
-      ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
-      issueIdentifier: issueContext?.identifier || agentSessionId,
-      prompt,
+    const accountDirective = parseAccountDirective({
+      texts: [
+        event.promptBody,
+        event.comment?.body,
+        event.promptContext,
+        issueContext?.title,
+        issueContext?.description,
+      ],
+      labels: issueContext?.labels?.nodes || issueContext?.labels || [],
     });
+    const modelGroup = inferModelGroup(modelChoice.model);
+
+    let selectedAccount = null;
+    let remoteProject = fallbackRemoteProject;
+    let selectionReason = "";
+    let launchResult = null;
+    const failedAccountIds = [];
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (multiAccountActive) {
+        const pick = await this.accountPool.selectAccount({
+          project: decision.project,
+          projectsConfig,
+          modelGroup,
+          overrideAccountId: attempt === 0 ? accountDirective.accountId : "",
+          excludeAccountIds: failedAccountIds,
+        });
+        selectedAccount = pick.account;
+        remoteProject = pick.remoteProject;
+        selectionReason = pick.reason;
+      }
+
+      if (!remoteProject) {
+        throw new Error(
+          `No target Remote Project configured for matched route (${decision.project?.name || decision.project?.key || "unknown"})`
+        );
+      }
+
+      try {
+        launchResult = await this.launcher.launchNew({
+          remoteProject,
+          mode: resolvedMode,
+          ...(modelChoice.model ? { model: modelChoice.model } : {}),
+          ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
+          ...(selectedAccount ? { account: selectedAccount } : {}),
+          issueIdentifier: issueContext?.identifier || agentSessionId,
+          prompt,
+        });
+        break;
+      } catch (launchErr) {
+        if (
+          multiAccountActive &&
+          selectedAccount &&
+          attempt === 0 &&
+          isFailoverEligibleLaunchError(launchErr)
+        ) {
+          failedAccountIds.push(selectedAccount.id);
+          const remaining = this.accountPool.getEligibleCandidates(
+            decision.project,
+            projectsConfig,
+            { excludeAccountIds: failedAccountIds }
+          );
+          if (remaining.length > 0) {
+            this.logger.warn?.(
+              `[dispatcher] Launch failed on account=${selectedAccount.id} (${launchErr.message}); failing over to another pool account...`
+            );
+            continue;
+          }
+        }
+        throw launchErr;
+      }
+    }
 
     const convId = launchResult.conversationId || null;
     this.logger.log?.(
-      `[dispatcher] Launched remote session agentSession=${agentSessionId} issue=${issueContext?.identifier || event.issue?.identifier || "-"} agyConversation=${convId || "-"} aceUvm=${launchResult.aceUvmId || "-"} resolvedRemoteProject=${launchResult.resolvedRemoteProjectName || "-"} model=${modelChoice.model || "default"}`
+      `[dispatcher] Launched remote session agentSession=${agentSessionId} issue=${issueContext?.identifier || event.issue?.identifier || "-"} account=${selectedAccount?.id || "default"} agyConversation=${convId || "-"} aceUvm=${launchResult.aceUvmId || "-"} resolvedRemoteProject=${launchResult.resolvedRemoteProjectName || "-"} model=${modelChoice.model || "default"}${selectionReason ? ` pick="${selectionReason}"` : ""}`
     );
 
     const initialExternalUrls = [ANTIGRAVITY_EXTERNAL_URL];
@@ -411,6 +516,7 @@ export class EventDispatcher {
           cancelResult = await this.launcher.cancel({
             conversationId: convId,
             issueIdentifier: issueContext?.identifier || agentSessionId,
+            ...(selectedAccount ? { account: selectedAccount } : {}),
           });
         } catch (err) {
           this.logger.warn?.(
@@ -424,6 +530,9 @@ export class EventDispatcher {
         projectKey: decision.project?.key || "default",
         projectName: decision.project?.name || remoteProject,
         remoteProject,
+        ...(selectedAccount
+          ? { accountId: selectedAccount.id, accountEmail: selectedAccount.email || null }
+          : {}),
         githubRepo: decision.project?.githubRepo || null,
         resolvedMode,
         ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
@@ -450,6 +559,9 @@ export class EventDispatcher {
       projectKey: decision.project?.key || "default",
       projectName: decision.project?.name || remoteProject,
       remoteProject,
+      ...(selectedAccount
+        ? { accountId: selectedAccount.id, accountEmail: selectedAccount.email || null }
+        : {}),
       githubRepo: decision.project?.githubRepo || null,
       resolvedMode,
       ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
@@ -473,8 +585,10 @@ export class EventDispatcher {
 
     if (!sessionCallback) {
       const branchLine = suggestedBranchName ? `- Suggested branch: \`${suggestedBranchName}\`` : null;
+      const accountLine = selectedAccount ? `- Dispatched account: \`${selectedAccount.id}\`` : null;
       const standaloneLines = [
         `✅ Routed to **${decision.project?.name || remoteProject}** (matched by \`${decision.matchedBy}\`) and launched isolated cloud Remote Agent.`,
+        accountLine,
         branchLine,
         convId
           ? `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``
@@ -489,6 +603,15 @@ export class EventDispatcher {
           body: standaloneLines.join("\n"),
         },
       });
+    } else if (selectedAccount) {
+      await this._safeSendActivity({
+        agentSessionId,
+        content: {
+          type: "thought",
+          body: `Dispatched to **${decision.project?.name || remoteProject}** on account \`${selectedAccount.id}\` (${selectionReason || "pool"}).`,
+        },
+        ephemeral: true,
+      });
     }
 
     if (sessionCallback && convId) {
@@ -496,6 +619,7 @@ export class EventDispatcher {
         agentSessionId,
         conversationId: convId,
         issueIdentifier: issueContext?.identifier || event.issue?.identifier || "",
+        ...(selectedAccount ? { account: selectedAccount } : {}),
       });
     }
   }
@@ -609,11 +733,13 @@ export class EventDispatcher {
           },
         });
 
+        const ciAccount = this.accountPool.resolveSessionAccount(latest.accountId);
         const launchResult = await this.launcher.resume({
           conversationId: latest.agyConversationId,
           mode: latest.resolvedMode || this.config.launcher.remoteMode,
           ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
           ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
+          ...(ciAccount ? { account: ciAccount } : {}),
           issueIdentifier: latest.issueIdentifier || agentSessionId,
           prompt,
         });
@@ -621,6 +747,7 @@ export class EventDispatcher {
         const convId = launchResult.conversationId || latest.agyConversationId;
         this.sessionStore.upsert(agentSessionId, {
           agyConversationId: convId,
+          ...(ciAccount ? { accountId: ciAccount.id, accountEmail: ciAccount.email || null } : {}),
           ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
           ...(branchName ? { prBranch: branchName } : {}),
           ciFixAttempts: attempts,
@@ -635,6 +762,7 @@ export class EventDispatcher {
             conversationId: convId,
             issueIdentifier: latest.issueIdentifier || "",
             isResume: true,
+            ...(ciAccount ? { account: ciAccount } : {}),
           });
         }
         return { handled: true, action: "ci_resumed", agentSessionId };
@@ -688,11 +816,13 @@ export class EventDispatcher {
           },
         });
 
+        const reviewAccount = this.accountPool.resolveSessionAccount(latest.accountId);
         const launchResult = await this.launcher.resume({
           conversationId: latest.agyConversationId,
           mode: latest.resolvedMode || this.config.launcher.remoteMode,
           ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
           ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
+          ...(reviewAccount ? { account: reviewAccount } : {}),
           issueIdentifier: latest.issueIdentifier || agentSessionId,
           prompt,
         });
@@ -704,6 +834,9 @@ export class EventDispatcher {
 
         this.sessionStore.upsert(agentSessionId, {
           agyConversationId: convId,
+          ...(reviewAccount
+            ? { accountId: reviewAccount.id, accountEmail: reviewAccount.email || null }
+            : {}),
           ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
           prUrl: ghEvent.prUrl,
           prRepo: ghEvent.repo,
@@ -729,6 +862,7 @@ export class EventDispatcher {
             conversationId: convId,
             issueIdentifier: latest.issueIdentifier || "",
             isResume: true,
+            ...(reviewAccount ? { account: reviewAccount } : {}),
           });
         }
         return { handled: true, action: "review_resumed", agentSessionId };

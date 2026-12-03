@@ -774,6 +774,7 @@ export class D1BridgeStore {
     runnerId,
     activeWatchers = 0,
     projectsCount = 0,
+    accounts = null,
     minIntervalMs = 60_000,
   }) {
     await ensureEdgeSchema(this.db);
@@ -781,6 +782,8 @@ export class D1BridgeStore {
     const normalizedRunnerId = String(runnerId || "runner");
     const normalizedWatchers = Number(activeWatchers || 0);
     const normalizedProjects = Number(projectsCount || 0);
+    const normalizedAccounts = Array.isArray(accounts) && accounts.length > 0 ? accounts : null;
+    const accountsJson = normalizedAccounts ? JSON.stringify(normalizedAccounts) : "";
 
     if (minIntervalMs > 0) {
       const existing = await this.db
@@ -789,11 +792,16 @@ export class D1BridgeStore {
       if (existing) {
         const prev = parseJsonSafe(existing.value_json, null);
         const prevMs = Number(prev?.lastSeenMs || existing.updated_at || 0);
+        const prevAccountsJson =
+          Array.isArray(prev?.accounts) && prev.accounts.length > 0
+            ? JSON.stringify(prev.accounts)
+            : "";
         const unchanged =
           prev &&
           prev.runnerId === normalizedRunnerId &&
           Number(prev.activeWatchers || 0) === normalizedWatchers &&
-          Number(prev.projectsCount || 0) === normalizedProjects;
+          Number(prev.projectsCount || 0) === normalizedProjects &&
+          prevAccountsJson === accountsJson;
         if (unchanged && now >= prevMs && now - prevMs < minIntervalMs) {
           return prev;
         }
@@ -806,6 +814,7 @@ export class D1BridgeStore {
       lastSeenMs: now,
       activeWatchers: normalizedWatchers,
       projectsCount: normalizedProjects,
+      ...(normalizedAccounts ? { accounts: normalizedAccounts } : {}),
     };
     await this.db
       .prepare(
@@ -843,6 +852,9 @@ export class D1BridgeStore {
       lastSeenAt: parsed?.lastSeenAt || null,
       activeWatchers: Number(parsed?.activeWatchers || 0),
       projectsCount: Number(parsed?.projectsCount || 0),
+      ...(Array.isArray(parsed?.accounts) && parsed.accounts.length > 0
+        ? { accounts: parsed.accounts }
+        : {}),
     };
   }
 

@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getAccountsConfig, loadAccountsConfig } from "./accounts.mjs";
+
+export { getAccountsConfig, loadAccountsConfig };
 
 /**
  * Parse a shell-compatible `.env` string, including single-quoted values with `'\''` escapes
@@ -136,8 +139,10 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
   const parsed = JSON.parse(fs.readFileSync(target, "utf8"));
   const projects = Array.isArray(parsed.projects) ? parsed.projects : [];
   const defaultLocalTimeoutSec = parsePositiveTimeoutSec(parsed.defaultLocalTimeoutSec);
+  const defaultRemoteProjects = normalizeRemoteProjectsMap(parsed.defaultRemoteProjects);
   return {
     defaultRemoteProject: String(parsed.defaultRemoteProject || ""),
+    defaultRemoteProjects,
     defaultMode: String(parsed.defaultMode || "accept-edits"),
     defaultModel: String(parsed.defaultModel || "").trim(),
     defaultEffort: String(parsed.defaultEffort || "").trim(),
@@ -146,32 +151,37 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
     defaultLocalCwd: String(parsed.defaultLocalCwd || "").trim(),
     defaultLocalSession: String(parsed.defaultLocalSession || "").trim(),
     ...(defaultLocalTimeoutSec !== undefined ? { defaultLocalTimeoutSec } : {}),
-    projects: projects.map((p) => ({
-      key: String(p.key || ""),
-      name: String(p.name || p.key || ""),
-      description: String(p.description || ""),
-      execution: p.execution ? String(p.execution).trim() : (parsed.defaultExecution ? String(parsed.defaultExecution).trim() : "remote"),
-      localBridgeUrl: String(p.localBridgeUrl || parsed.defaultLocalBridgeUrl || "").trim(),
-      localCwd: String(p.localCwd || parsed.defaultLocalCwd || "").trim(),
-      localSession: String(p.localSession || parsed.defaultLocalSession || "").trim(),
-      localTimeoutSec: parsePositiveTimeoutSec(p.localTimeoutSec),
-      remoteProject: String(p.remoteProject || parsed.defaultRemoteProject || ""),
-      mode: p.mode ? String(p.mode) : undefined,
-      model: p.model ? String(p.model).trim() : undefined,
-      effort: p.effort ? String(p.effort).trim() : undefined,
-      githubRepo: String(p.githubRepo || "").trim(),
-      memoryBank: String(p.memoryBank || "").trim(),
-      workflowPath: String(p.workflowPath || "WORKFLOW.md").trim() || "WORKFLOW.md",
-      localPath: String(p.localPath || "").trim(),
-      extraInstructions: String(p.extraInstructions || ""),
-      linear: {
-        projectIds: normalizeList(p.linear?.projectIds),
-        projectSlugs: normalizeList(p.linear?.projectSlugs),
-        projectNames: normalizeList(p.linear?.projectNames),
-        teamKeys: normalizeList(p.linear?.teamKeys),
-        labels: normalizeList(p.linear?.labels),
-      },
-    })),
+    projects: projects.map((p) => {
+      const remoteProjects = normalizeRemoteProjectsMap(p.remoteProjects);
+      return {
+        key: String(p.key || ""),
+        name: String(p.name || p.key || ""),
+        description: String(p.description || ""),
+        execution: p.execution ? String(p.execution).trim() : (parsed.defaultExecution ? String(parsed.defaultExecution).trim() : "remote"),
+        localBridgeUrl: String(p.localBridgeUrl || parsed.defaultLocalBridgeUrl || "").trim(),
+        localCwd: String(p.localCwd || parsed.defaultLocalCwd || "").trim(),
+        localSession: String(p.localSession || parsed.defaultLocalSession || "").trim(),
+        localTimeoutSec: parsePositiveTimeoutSec(p.localTimeoutSec),
+        remoteProject: String(p.remoteProject || parsed.defaultRemoteProject || ""),
+        remoteProjects,
+        preferredAccount: String(p.preferredAccount || "").trim(),
+        mode: p.mode ? String(p.mode) : undefined,
+        model: p.model ? String(p.model).trim() : undefined,
+        effort: p.effort ? String(p.effort).trim() : undefined,
+        githubRepo: String(p.githubRepo || "").trim(),
+        memoryBank: String(p.memoryBank || "").trim(),
+        workflowPath: String(p.workflowPath || "WORKFLOW.md").trim() || "WORKFLOW.md",
+        localPath: String(p.localPath || "").trim(),
+        extraInstructions: String(p.extraInstructions || ""),
+        linear: {
+          projectIds: normalizeList(p.linear?.projectIds),
+          projectSlugs: normalizeList(p.linear?.projectSlugs),
+          projectNames: normalizeList(p.linear?.projectNames),
+          teamKeys: normalizeList(p.linear?.teamKeys),
+          labels: normalizeList(p.linear?.labels),
+        },
+      };
+    }),
   };
 }
 
@@ -185,6 +195,21 @@ function parsePositiveTimeoutSec(value) {
 
 function normalizeList(value) {
   return Array.isArray(value) ? value.map((item) => String(item).trim()).filter(Boolean) : [];
+}
+
+function normalizeRemoteProjectsMap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    const cleanKey = String(k || "").trim();
+    const cleanVal = String(v || "").trim();
+    if (cleanKey && cleanVal) {
+      out[cleanKey] = cleanVal;
+    }
+  }
+  return out;
 }
 
 /**
@@ -226,6 +251,12 @@ export function loadConfig(
   const projectsFile = path.join(rootDir, "config", "projects.json");
   const projectsExampleFile = path.join(rootDir, "config", "projects.example.json");
   const projectsConfig = loadProjectsConfig(projectsFile, projectsExampleFile);
+
+  const accountsFile = String(env.ACCOUNTS_CONFIG_FILE || "").trim()
+    ? path.resolve(rootDir, String(env.ACCOUNTS_CONFIG_FILE).trim())
+    : path.join(rootDir, "config", "accounts.json");
+  const accountsExampleFile = path.join(rootDir, "config", "accounts.example.json");
+  const accountsConfig = loadAccountsConfig(accountsFile, env);
 
   const publicBaseUrl = String(env.PUBLIC_BASE_URL || "")
     .trim()
@@ -292,6 +323,8 @@ export function loadConfig(
       envFile,
       projectsFile,
       projectsExampleFile,
+      accountsFile,
+      accountsExampleFile,
       tokensFile: path.join(rootDir, "data", "tokens.json"),
       sessionsFile: path.join(rootDir, "data", "sessions.json"),
       logsDir: path.join(rootDir, "logs"),
@@ -385,6 +418,7 @@ export function loadConfig(
       timeoutMs: parsePollIntervalMs(env.TRIAGE_SYNC_TIMEOUT_MS, 2_000, 200),
     },
     projectsConfig,
+    accountsConfig,
   };
 }
 

@@ -325,6 +325,9 @@ export function createEdgeWorkerHandler({
           activeWatchers: runnerStatus.activeWatchers,
           runnerOnline: runnerStatus.online,
           runnerLastSeenAt: runnerStatus.lastSeenAt,
+          ...(Array.isArray(runnerStatus.accounts) && runnerStatus.accounts.length > 0
+            ? { accounts: runnerStatus.accounts }
+            : {}),
         });
       }
 
@@ -633,6 +636,7 @@ async function processLinearWebhookOnEdge({
           agentSessionId,
           conversationId: existing.agyConversationId,
           issueIdentifier: issueIdentifier || "",
+          ...(existing.accountId ? { accountId: existing.accountId } : {}),
         },
       });
     }
@@ -1241,6 +1245,9 @@ async function handleRunnerApi({
       runnerId,
       activeWatchers: Number(body.activeWatchers || 0),
       projectsCount: Number(body.projectsCount || 0),
+      ...(Array.isArray(body.accounts) && body.accounts.length > 0
+        ? { accounts: body.accounts }
+        : {}),
     });
 
     if (body.triageState && typeof body.triageState === "object") {
@@ -1289,6 +1296,7 @@ async function handleRunnerApi({
         linearSessionId: s.linearSessionId,
         agyConversationId: s.agyConversationId,
         issueIdentifier: s.issueIdentifier || "",
+        ...(s.accountId ? { accountId: s.accountId } : {}),
         ...(s.prUrl ? { prUrl: s.prUrl } : {}),
         ...(s.prRepo ? { prRepo: s.prRepo } : {}),
         ...(s.prNumber !== undefined ? { prNumber: s.prNumber } : {}),
@@ -1328,9 +1336,13 @@ async function handleRunnerApi({
       if (current?.status === "stopped") {
         sessionStopped = true;
         const newConv = body.sessionPatch?.agyConversationId;
+        const stopAccountId = body.sessionPatch?.accountId || current.accountId || "";
+        const stopAccountEmail = body.sessionPatch?.accountEmail || current.accountEmail || "";
         if (newConv && newConv !== current.agyConversationId) {
           await store.upsertSession(agentSessionId, {
             agyConversationId: newConv,
+            ...(stopAccountId ? { accountId: stopAccountId } : {}),
+            ...(stopAccountEmail ? { accountEmail: stopAccountEmail } : {}),
             status: "stopped",
           });
           await store.enqueueJob({
@@ -1340,6 +1352,7 @@ async function handleRunnerApi({
               agentSessionId,
               conversationId: newConv,
               issueIdentifier: current.issueIdentifier || "",
+              ...(stopAccountId ? { accountId: stopAccountId } : {}),
             },
           });
         }

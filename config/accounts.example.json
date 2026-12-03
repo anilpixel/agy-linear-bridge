@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "defaultAccount": "primary",
+  "strategy": "quota-balanced",
+  "quotaCacheTtlMs": 60000,
+  "quotasApiUrl": "",
+  "quotasFile": "",
+  "accounts": [
+    {
+      "id": "primary",
+      "email": "primary@example.com",
+      "label": "Antigravity Primary",
+      "enabled": true,
+      "homeDir": "/home/ubuntu",
+      "agyBin": "/home/ubuntu/.local/bin/agy",
+      "linuxUser": "",
+      "weight": 1,
+      "maxConcurrent": 2,
+      "projects": []
+    },
+    {
+      "id": "secondary",
+      "email": "secondary@example.com",
+      "label": "Antigravity Secondary",
+      "enabled": true,
+      "homeDir": "/home/ubuntu/.agy-accounts/secondary",
+      "agyBin": "/home/ubuntu/.local/bin/agy",
+      "linuxUser": "",
+      "weight": 1,
+      "maxConcurrent": 2,
+      "projects": []
+    }
+  ]
+}

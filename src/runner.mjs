@@ -3,6 +3,12 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import {
+  AccountPool,
+  inferModelGroup,
+  isFailoverEligibleLaunchError,
+  parseAccountDirective,
+} from "./accounts.mjs";
 import { getProjectsConfig } from "./config.mjs";
 import {
   buildDispatchPrompt,
@@ -185,6 +191,7 @@ export class EdgeRunner {
     launcher = new RemoteAgentLauncher({ config }),
     workflowLoader = null,
     memoryClient = null,
+    accountPool = null,
     routeIssueFn = routeIssue,
     watcher = null,
     fetchImpl = fetch,
@@ -239,18 +246,29 @@ export class EdgeRunner {
     this.workflowLoader = workflowLoader || new WorkflowLoader({ config, logger });
     this.memoryClient = memoryClient || new HindsightMemoryClient({ config, logger });
     this.sessionMirror = new RunnerSessionMirror();
+    this.activeAccountByJob = new Map();
     this.linearProxy = new EdgeLinearProxy({
       edgeBaseUrl: this.edgeBaseUrl,
       runnerSecret: this.runnerSecret,
       sessionMirror: this.sessionMirror,
       fetchImpl,
     });
+    this.accountPool =
+      accountPool ||
+      new AccountPool({
+        config,
+        fetchImpl: this.triageFetchImpl || this.fetchImpl,
+        nowFn,
+        logger,
+        getActiveCountByAccountFn: (accountId) => this._activeCountForAccount(accountId),
+      });
     this.watcher =
       watcher ||
       new RemoteStreamWatcher({
         config,
         linearClient: this.linearProxy,
         sessionStore: this.sessionMirror,
+        resolveAccountFn: (accountId) => this.accountPool.resolveSessionAccount(accountId),
         logger,
       });
     this.running = false;
@@ -268,6 +286,20 @@ export class EdgeRunner {
     return typeof this.watcher?.activeCount === "function"
       ? Math.max(0, Number(this.watcher.activeCount()) || 0)
       : 0;
+  }
+
+  _activeCountForAccount(accountId) {
+    const clean = String(accountId || "").trim();
+    if (!clean) return 0;
+    const watched =
+      typeof this.watcher?.activeCountByAccount === "function"
+        ? this.watcher.activeCountByAccount(clean)
+        : 0;
+    let inFlight = 0;
+    for (const accId of this.activeAccountByJob.values()) {
+      if (accId === clean) inFlight += 1;
+    }
+    return watched + inFlight;
   }
 
   _headers() {
@@ -315,12 +347,24 @@ export class EdgeRunner {
         continue;
       }
       const hadExisting = Boolean(existing);
+      let account = null;
+      if (sess.accountId) {
+        try {
+          account = this.accountPool.resolveSessionAccount(sess.accountId);
+        } catch (err) {
+          this.logger.warn?.(
+            `[runner] Skipping watcher hydration for session=${sid}: ${err.message}`
+          );
+          continue;
+        }
+      }
       this.sessionMirror.upsert(sid, { ...sess, status: "active" });
       const started = this.watcher.start({
         agentSessionId: sid,
         conversationId: convId,
         issueIdentifier: sess.issueIdentifier || "",
         isResume: true,
+        ...(account ? { account } : {}),
       });
       if (started === false) {
         if (!hadExisting) {
@@ -446,6 +490,9 @@ export class EdgeRunner {
     const activeJobIds = Array.from(this.activeJobs.keys());
     const requestHydration = Boolean(this._needsHydration && this.config.watcher?.enabled !== false);
     const pendingTriageSync = await this._loadTriageStateForSync();
+    const accountsSummary = this.accountPool.isMultiAccountEnabled()
+      ? await this.accountPool.getPoolSummary({ probeQuotas: false, projectsConfig })
+      : [];
 
     const res = await this.fetchImpl(`${this.edgeBaseUrl}/api/runner/poll`, {
       method: "POST",
@@ -457,6 +504,7 @@ export class EdgeRunner {
         activeWatchers: this.watcher.activeCount(),
         projectsCount: projectsConfig.projects.length,
         activeSessionIds,
+        ...(accountsSummary.length > 0 ? { accounts: accountsSummary } : {}),
         ...(pendingTriageSync ? { triageState: pendingTriageSync.snapshot } : {}),
         ...(requestHydration
           ? {
@@ -519,6 +567,7 @@ export class EdgeRunner {
         .finally(() => {
           if (jobKey) {
             this.activeJobs.delete(jobKey);
+            this.activeAccountByJob.delete(jobKey);
           }
           const finishedAt = this.nowFn();
           this._lastJobAt = finishedAt;
@@ -549,7 +598,7 @@ export class EdgeRunner {
     const { id: jobId, agentSessionId, kind, payload = {}, session } = job;
     try {
       if (kind === "stop_session") {
-        await this._handleStopJob(jobId, agentSessionId, payload);
+        await this._handleStopJob(jobId, agentSessionId, payload, session);
         return;
       }
 
@@ -595,15 +644,28 @@ export class EdgeRunner {
     }
   }
 
-  async _handleStopJob(jobId, agentSessionId, payload) {
+  async _handleStopJob(jobId, agentSessionId, payload, session = null) {
+    const mirrored = this.sessionMirror.get(agentSessionId);
     this.sessionMirror.upsert(agentSessionId, { status: "stopped" });
     this.watcher.stop(agentSessionId);
 
     if (payload.conversationId && typeof this.launcher.cancel === "function") {
+      const boundAccountId = payload.accountId || session?.accountId || mirrored?.accountId || "";
+      let cancelAccount = null;
+      if (boundAccountId) {
+        try {
+          cancelAccount = this.accountPool.resolveSessionAccount(boundAccountId);
+        } catch (err) {
+          this.logger.warn?.(
+            `[runner] Cancel account lookup warning session=${agentSessionId}: ${err.message}`
+          );
+        }
+      }
       try {
         await this.launcher.cancel({
           conversationId: payload.conversationId,
           issueIdentifier: payload.issueIdentifier || agentSessionId,
+          ...(cancelAccount ? { account: cancelAccount } : {}),
         });
       } catch (err) {
         this.logger.warn?.(
@@ -697,12 +759,18 @@ export class EdgeRunner {
         isResume: true,
       });
 
+      const sessionAccount = this.accountPool.resolveSessionAccount(existing.accountId);
+      if (sessionAccount && jobId) {
+        this.activeAccountByJob.set(String(jobId), sessionAccount.id);
+      }
+
       this.watcher.stop(agentSessionId);
       const launchResult = await this.launcher.resume({
         conversationId: existing.agyConversationId,
         mode: existing.resolvedMode || this.config.launcher.remoteMode,
         ...(modelChoice.model ? { model: modelChoice.model } : {}),
         ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
+        ...(sessionAccount ? { account: sessionAccount } : {}),
         issueIdentifier: issueIdentifier || agentSessionId,
         prompt,
       });
@@ -710,6 +778,9 @@ export class EdgeRunner {
       const convId = launchResult.conversationId || existing.agyConversationId;
       const sessionPatch = {
         agyConversationId: convId,
+        ...(sessionAccount
+          ? { accountId: sessionAccount.id, accountEmail: sessionAccount.email || null }
+          : {}),
         ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
         ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
         ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
@@ -729,8 +800,11 @@ export class EdgeRunner {
                   type: "response",
                   body: [
                     `✅ Forwarded follow-up to cloud Remote Agent session.`,
+                    sessionAccount ? `- Account: \`${sessionAccount.id}\`` : null,
                     `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``,
-                  ].join("\n"),
+                  ]
+                    .filter(Boolean)
+                    .join("\n"),
                 },
               },
             }),
@@ -748,6 +822,7 @@ export class EdgeRunner {
           conversationId: convId,
           issueIdentifier,
           isResume: true,
+          ...(sessionAccount ? { account: sessionAccount } : {}),
         });
       }
       return;
@@ -854,6 +929,9 @@ export class EdgeRunner {
       return;
     }
 
+    const routerAccount = this.accountPool.isMultiAccountEnabled()
+      ? await this.accountPool.selectHealthiestAccount("gemini")
+      : null;
     const decision = await this.routeIssueFn({
       issueContext,
       promptContext: [event.promptContext, event.comment?.body, event.promptBody]
@@ -862,6 +940,7 @@ export class EdgeRunner {
       projectsConfig,
       routerConfig: this.config.router,
       agyBin: this.config.launcher.agyBin,
+      ...(routerAccount ? { account: routerAccount } : {}),
     });
 
     if (decision.action === "elicit") {
@@ -964,12 +1043,13 @@ export class EdgeRunner {
       return;
     }
 
-    const remoteProject =
+    const multiAccountActive = this.accountPool.isMultiAccountEnabled();
+    const fallbackRemoteProject =
       decision.remoteProject ||
       decision.project?.remoteProject ||
       projectsConfig.defaultRemoteProject;
 
-    if (!remoteProject) {
+    if (!multiAccountActive && !fallbackRemoteProject) {
       throw new Error(
         `No target Remote Project configured for matched route (${decision.project?.name || decision.project?.key || "unknown"})`
       );
@@ -1026,14 +1106,81 @@ export class EdgeRunner {
       isResume: false,
     });
 
-    const launchResult = await this.launcher.launchNew({
-      remoteProject,
-      mode: resolvedMode,
-      ...(modelChoice.model ? { model: modelChoice.model } : {}),
-      ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
-      issueIdentifier: issueContext?.identifier || agentSessionId,
-      prompt,
+    const accountDirective = parseAccountDirective({
+      texts: [
+        event.promptBody,
+        event.comment?.body,
+        event.promptContext,
+        issueContext?.title,
+        issueContext?.description,
+      ],
+      labels: issueContext?.labels?.nodes || issueContext?.labels || [],
     });
+    const modelGroup = inferModelGroup(modelChoice.model);
+
+    let selectedAccount = null;
+    let remoteProject = fallbackRemoteProject;
+    let selectionReason = "";
+    let launchResult = null;
+    const failedAccountIds = [];
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (multiAccountActive) {
+        const pick = await this.accountPool.selectAccount({
+          project: decision.project,
+          projectsConfig,
+          modelGroup,
+          overrideAccountId: attempt === 0 ? accountDirective.accountId : "",
+          excludeAccountIds: failedAccountIds,
+        });
+        selectedAccount = pick.account;
+        remoteProject = pick.remoteProject;
+        selectionReason = pick.reason;
+        if (selectedAccount && jobId) {
+          this.activeAccountByJob.set(String(jobId), selectedAccount.id);
+        }
+      }
+
+      if (!remoteProject) {
+        throw new Error(
+          `No target Remote Project configured for matched route (${decision.project?.name || decision.project?.key || "unknown"})`
+        );
+      }
+
+      try {
+        launchResult = await this.launcher.launchNew({
+          remoteProject,
+          mode: resolvedMode,
+          ...(modelChoice.model ? { model: modelChoice.model } : {}),
+          ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
+          ...(selectedAccount ? { account: selectedAccount } : {}),
+          issueIdentifier: issueContext?.identifier || agentSessionId,
+          prompt,
+        });
+        break;
+      } catch (launchErr) {
+        if (
+          multiAccountActive &&
+          selectedAccount &&
+          attempt === 0 &&
+          isFailoverEligibleLaunchError(launchErr)
+        ) {
+          failedAccountIds.push(selectedAccount.id);
+          const remaining = this.accountPool.getEligibleCandidates(
+            decision.project,
+            projectsConfig,
+            { excludeAccountIds: failedAccountIds }
+          );
+          if (remaining.length > 0) {
+            this.logger.warn?.(
+              `[runner] Launch failed on account=${selectedAccount.id} (${launchErr.message}); failing over to another pool account...`
+            );
+            continue;
+          }
+        }
+        throw launchErr;
+      }
+    }
 
     const convId = launchResult.conversationId || null;
     const initialExternalUrls = [ANTIGRAVITY_EXTERNAL_URL];
@@ -1043,6 +1190,9 @@ export class EdgeRunner {
       projectKey: decision.project?.key || "default",
       projectName: decision.project?.name || remoteProject,
       remoteProject,
+      ...(selectedAccount
+        ? { accountId: selectedAccount.id, accountEmail: selectedAccount.email || null }
+        : {}),
       githubRepo: decision.project?.githubRepo || null,
       resolvedMode,
       ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
@@ -1060,8 +1210,10 @@ export class EdgeRunner {
     };
 
     const branchLine = suggestedBranchName ? `- Suggested branch: \`${suggestedBranchName}\`` : null;
+    const accountLine = selectedAccount ? `- Dispatched account: \`${selectedAccount.id}\`` : null;
     const standaloneLines = [
       `✅ Routed to **${decision.project?.name || remoteProject}** (matched by \`${decision.matchedBy}\`) and launched cloud Remote Agent:`,
+      accountLine,
       branchLine,
       convId
         ? `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``
@@ -1074,7 +1226,17 @@ export class EdgeRunner {
       sessionPatch,
       sessionUpdate: { externalUrls: initialExternalUrls },
       ...(sessionCallback
-        ? {}
+        ? selectedAccount
+          ? {
+              linearActivity: {
+                content: {
+                  type: "thought",
+                  body: `Dispatched to **${decision.project?.name || remoteProject}** on account \`${selectedAccount.id}\` (${selectionReason || "pool"}).`,
+                },
+                ephemeral: true,
+              },
+            }
+          : {}
         : {
             linearActivity: {
               content: {
@@ -1096,6 +1258,7 @@ export class EdgeRunner {
         agentSessionId,
         conversationId: convId,
         issueIdentifier: sessionPatch.issueIdentifier || "",
+        ...(selectedAccount ? { account: selectedAccount } : {}),
       });
     }
   }
@@ -1238,6 +1401,10 @@ export class EdgeRunner {
     });
 
     this.watcher.stop(agentSessionId);
+    const feedbackAccount = this.accountPool.resolveSessionAccount(existing.accountId);
+    if (feedbackAccount && jobId) {
+      this.activeAccountByJob.set(String(jobId), feedbackAccount.id);
+    }
     const feedbackModel = resolveModelSelection({
       launcherConfig: this.config.launcher,
       existingSession: existing,
@@ -1248,6 +1415,7 @@ export class EdgeRunner {
       mode: existing.resolvedMode || this.config.launcher.remoteMode,
       ...(feedbackModel.model ? { model: feedbackModel.model } : {}),
       ...(feedbackModel.effort ? { effort: feedbackModel.effort } : {}),
+      ...(feedbackAccount ? { account: feedbackAccount } : {}),
       issueIdentifier: existing.issueIdentifier || agentSessionId,
       prompt,
     });
@@ -1255,6 +1423,9 @@ export class EdgeRunner {
     const convId = launchResult.conversationId || existing.agyConversationId;
     const sessionPatch = {
       agyConversationId: convId,
+      ...(feedbackAccount
+        ? { accountId: feedbackAccount.id, accountEmail: feedbackAccount.email || null }
+        : {}),
       ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
       ...(branchName ? { prBranch: branchName } : {}),
       status: sessionCallback ? "active" : "resumed",
@@ -1279,6 +1450,7 @@ export class EdgeRunner {
         conversationId: convId,
         issueIdentifier: existing.issueIdentifier || "",
         isResume: true,
+        ...(feedbackAccount ? { account: feedbackAccount } : {}),
       });
     }
   }
