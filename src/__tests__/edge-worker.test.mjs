@@ -946,6 +946,13 @@ test("notifyPmWebhook supports Rakazo Bearer + Idempotency-Key auth (auto-detect
           secret: "rkz_wh_jianghu_secret",
         },
         {
+          name: "routine-rakazo",
+          repos: ["anilpixel/routine-repo"],
+          projectKeys: [],
+          url: "https://bot.viblab.dev/api/v1/routines/cmx7d5o2t0002x3921korsy6y/webhook",
+          secret: "rkz_wh_routine_secret",
+        },
+        {
           name: "explicit-bearer",
           repos: ["anilpixel/custom-repo"],
           projectKeys: [],
@@ -1010,6 +1017,25 @@ test("notifyPmWebhook supports Rakazo Bearer + Idempotency-Key auth (auto-detect
   assert.equal(deliveries[3].url, "https://signal.openbot.run/v1/webhooks/chief-default");
   assert.equal(deliveries[3].headers.Authorization, undefined);
   assert.ok(deliveries[3].headers["X-OpenBot-Signature"]?.startsWith("sha256="));
+
+  // 4) Rakazo /api/v1/routines/<id>/webhook URL auto-detected -> Bearer + Idempotency-Key
+  const okRoutine = await notifyPmWebhook({
+    cfg,
+    fetchImpl: fakeFetch,
+    event: {
+      kind: "agent_response",
+      githubRepo: "anilpixel/routine-repo",
+      issueIdentifier: "PER-1303",
+    },
+  });
+  assert.equal(okRoutine, true);
+  assert.equal(
+    deliveries[4].url,
+    "https://bot.viblab.dev/api/v1/routines/cmx7d5o2t0002x3921korsy6y/webhook"
+  );
+  assert.equal(deliveries[4].headers.Authorization, "Bearer rkz_wh_routine_secret");
+  assert.ok(deliveries[4].headers["Idempotency-Key"]);
+  assert.equal(deliveries[4].headers["X-OpenBot-Signature"], undefined);
 });
 
 test("EdgeD1Store throttles identical runner_heartbeat writes within 60s and writes on change or expiry", async () => {

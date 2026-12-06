@@ -198,7 +198,7 @@ export function resolvePmWebhookAuthMode(url, explicitAuthMode = null) {
   const explicit = String(explicitAuthMode || "").trim().toLowerCase();
   if (explicit === "bearer" || explicit === "rakazo") return "bearer";
   if (explicit === "openbot" || explicit === "hmac") return "openbot";
-  if (/\/api\/v1\/bots\/[^/]+\/webhook(?:$|[?#])/i.test(String(url || ""))) {
+  if (/\/api\/v1\/(?:bots|routines)\/[^/]+\/webhook(?:$|[?#])/i.test(String(url || ""))) {
     return "bearer";
   }
   return "openbot";
