@@ -53,6 +53,7 @@ export function isDebouncedExternalProbeKey(dedupeKey) {
   const key = String(dedupeKey || "");
   return (
     key === "hindsight-ui-external" ||
+    key === "dash-ui-external" ||
     key.startsWith("worker-down:") ||
     key === "hindsight-api-down"
   );
@@ -70,7 +71,7 @@ function readStreakCount(entry) {
 }
 
 export const DEFAULT_WORKERS = [
-  { id: "edge-ezios", label: "Edge Ezios", name: "agy-linear-bridge", url: "https://agy-linear.viblab.dev/health" },
+  { id: "edge-ezios", label: "Edge Anilpixel", name: "agy-linear-bridge", url: "https://agy-linear.viblab.dev/health" },
   { id: "edge-lina", label: "Edge Lina", name: "agy-linear-linear", url: "https://agy-linear-linear.viblab.dev/health" },
 ];
 
@@ -79,7 +80,10 @@ export const SYSTEM_SERVICES = [
   "cloudflared.service",
   "openbot.service",
   "viblab-dash.service",
-  "openbot-clawbot-bridge.service",
+  "rakazo-api.service",
+  "rakazo-worker.service",
+  "rakazo-web.service",
+  "rakazo-clawbot-bridge.service",
 ];
 
 async function defaultRunCmd(bin, args, { timeoutMs = 8000, env = process.env } = {}) {
@@ -274,6 +278,42 @@ export async function probeHindsightUi({
   };
 }
 
+export async function probeDashAccess({
+  externalUrl = "https://dash.viblab.dev/",
+  externalTimeoutMs = 8000,
+  fetchImpl = fetch,
+} = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), externalTimeoutMs);
+  try {
+    const res = await fetchImpl(externalUrl, {
+      method: "GET",
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    const status = Number(res.status || 0);
+    const location = String(res.headers?.get?.("location") || "");
+    const isAccessRedirect =
+      status === 302 && /cloudflareaccess\.com|\/cdn-cgi\/access\/login/i.test(location);
+    return {
+      url: externalUrl,
+      externalHttpStatus: status,
+      accessGateOk: isAccessRedirect,
+      accessBypassed: status === 200,
+    };
+  } catch (err) {
+    return {
+      url: externalUrl,
+      externalHttpStatus: 0,
+      accessGateOk: false,
+      accessBypassed: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function probeSystemdServices(runCmd = defaultRunCmd) {
   const checks = [];
   for (const name of SYSTEM_SERVICES) {
@@ -463,7 +503,17 @@ export async function collectParitySnapshot(runCmd = defaultRunCmd, nowIso = new
 /**
  * Pure threshold evaluator -> deterministic status, 6 traffic lights, and anomalies[].
  */
-export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, parity, host, kit, collectedAt }) {
+export function evaluateHealth({
+  workers,
+  services,
+  hindsightUi,
+  dashAccess = null,
+  hindsightApi,
+  parity,
+  host,
+  kit,
+  collectedAt,
+}) {
   const anomalies = [];
 
   const pushAnomaly = (dedupeKey, severity, summary, suggestedAction) => {
@@ -552,6 +602,24 @@ export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, p
         "crit",
         `Oracle 本地 hindsight-ui (127.0.0.1:9999) 异常 (HTTP ${hindsightUi.localHttpStatus})`,
         "检查 hindsight-ui.service 状态与日志"
+      );
+    }
+  }
+
+  if (dashAccess) {
+    if (dashAccess.accessBypassed) {
+      pushAnomaly(
+        "dash-access-bypass",
+        "crit",
+        "高危：dash.viblab.dev 返回 HTTP 200（Cloudflare Access 门禁失效！）",
+        "立即检查 Cloudflare Zero Trust Access 策略并恢复 Allow Owner 限制"
+      );
+    } else if (!dashAccess.accessGateOk) {
+      pushAnomaly(
+        "dash-ui-external",
+        "crit",
+        `dash.viblab.dev 外网探活异常 (HTTP ${dashAccess.externalHttpStatus})`,
+        "检查 oracle-hub cloudflared 隧道与 Cloudflare Access 配置"
       );
     }
   }
@@ -656,12 +724,24 @@ export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, p
     {
       id: "access-gate",
       label: "Access 门禁",
-      state: hindsightUi?.accessGateOk ? "ok" : "err",
-      detail: hindsightUi?.accessBypassed
-        ? "200 门禁失效!"
-        : hindsightUi?.accessGateOk
-          ? "302 正常"
-          : `HTTP ${hindsightUi?.externalHttpStatus ?? 0}`,
+      state:
+        hindsightUi?.accessGateOk && (!dashAccess || dashAccess.accessGateOk)
+          ? "ok"
+          : "err",
+      detail:
+        hindsightUi?.accessBypassed && dashAccess?.accessBypassed
+          ? "200 门禁失效 (2/2)!"
+          : hindsightUi?.accessBypassed
+            ? "hindsight 200 门禁失效!"
+            : dashAccess?.accessBypassed
+              ? "dash 200 门禁失效!"
+              : hindsightUi?.accessGateOk && (!dashAccess || dashAccess.accessGateOk)
+                ? dashAccess
+                  ? "302 正常 (2/2)"
+                  : "302 正常"
+                : dashAccess && !dashAccess.accessGateOk && hindsightUi?.accessGateOk
+                  ? `dash HTTP ${dashAccess.externalHttpStatus ?? 0}`
+                  : `HTTP ${hindsightUi?.externalHttpStatus ?? 0}`,
     },
     {
       id: "parity",
@@ -686,6 +766,7 @@ export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, p
     workers,
     services,
     hindsightUi,
+    dashAccess: dashAccess ?? null,
     hindsightApi,
     parity,
     host,
@@ -896,10 +977,11 @@ export async function runOpsHealthCollector({
   const collectedAt = new Date(nowMs).toISOString();
   const prevState = readJsonSafe(stateFile, { activeAlerts: {}, failureStreaks: {}, parityCache: null });
 
-  const [workers, services, hindsightUi, hindsightApi, host] = await Promise.all([
+  const [workers, services, hindsightUi, dashAccess, hindsightApi, host] = await Promise.all([
     Promise.all(DEFAULT_WORKERS.map((w) => probeWorker(w, fetchImpl))),
     probeSystemdServices(runCmd),
     probeHindsightUi({ fetchImpl }),
+    probeDashAccess({ fetchImpl }),
     probeHindsightApi({ runCmd }),
     collectHostResources(runCmd),
   ]);
@@ -920,6 +1002,7 @@ export async function runOpsHealthCollector({
     workers,
     services,
     hindsightUi,
+    dashAccess,
     hindsightApi,
     parity,
     host,

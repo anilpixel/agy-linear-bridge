@@ -7,6 +7,7 @@ import {
   computeAlertNotifications,
   evaluateHealth,
   isDebouncedExternalProbeKey,
+  probeDashAccess,
   probeHindsightUi,
   pushSnapshotToDash,
   readKitRevisionsSummary,
@@ -462,6 +463,14 @@ test("runOpsHealthCollector persists external failureStreaks and mocks wx-notify
         }),
       };
     }
+    if (url.includes("dash.viblab.dev")) {
+      return {
+        status: 302,
+        headers: new Headers({
+          location: "https://example.cloudflareaccess.com/cdn-cgi/access/login/dash.viblab.dev",
+        }),
+      };
+    }
     if (url.includes("agy-linear.viblab.dev/health")) {
       if (failEziosWorker) {
         throw new Error("fetch failed");
@@ -616,4 +625,52 @@ test("runOpsHealthCollector persists external failureStreaks and mocks wx-notify
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("probeDashAccess and evaluateHealth guard dash.viblab.dev Cloudflare Access 302 gate", async () => {
+  const okRes = await probeDashAccess({
+    fetchImpl: async () => ({
+      status: 302,
+      headers: new Headers({
+        location: "https://example.cloudflareaccess.com/cdn-cgi/access/login/dash.viblab.dev",
+      }),
+    }),
+  });
+  assert.equal(okRes.url, "https://dash.viblab.dev/");
+  assert.equal(okRes.externalHttpStatus, 302);
+  assert.equal(okRes.accessGateOk, true);
+  assert.equal(okRes.accessBypassed, false);
+
+  const bypassRes = await probeDashAccess({
+    fetchImpl: async () => ({ status: 200, headers: new Headers() }),
+  });
+  assert.equal(bypassRes.accessGateOk, false);
+  assert.equal(bypassRes.accessBypassed, true);
+
+  const errRes = await probeDashAccess({
+    fetchImpl: async () => {
+      throw new Error("network timeout");
+    },
+  });
+  assert.equal(errRes.externalHttpStatus, 0);
+  assert.equal(errRes.accessGateOk, false);
+  assert.equal(errRes.accessBypassed, false);
+  assert.match(errRes.error || "", /timeout/);
+
+  const healthyEval = evaluateHealth({ ...HEALTHY_INPUT, dashAccess: okRes });
+  assert.equal(healthyEval.status, "ok");
+  assert.equal(healthyEval.dashAccess?.accessGateOk, true);
+  assert.equal(healthyEval.lights.find((l) => l.id === "access-gate")?.detail, "302 正常 (2/2)");
+
+  const bypassEval = evaluateHealth({ ...HEALTHY_INPUT, dashAccess: bypassRes });
+  assert.equal(bypassEval.status, "crit");
+  assert.ok(bypassEval.anomalies.some((a) => a.dedupeKey === "dash-access-bypass" && a.severity === "crit"));
+  assert.equal(bypassEval.lights.find((l) => l.id === "access-gate")?.state, "err");
+
+  const extErrEval = evaluateHealth({ ...HEALTHY_INPUT, dashAccess: errRes });
+  assert.equal(extErrEval.status, "crit");
+  assert.ok(extErrEval.anomalies.some((a) => a.dedupeKey === "dash-ui-external" && a.severity === "crit"));
+
+  assert.equal(isDebouncedExternalProbeKey("dash-ui-external"), true);
+  assert.equal(isDebouncedExternalProbeKey("dash-access-bypass"), false);
 });
