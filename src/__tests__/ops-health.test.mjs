@@ -7,10 +7,12 @@ import {
   computeAlertNotifications,
   evaluateHealth,
   isDebouncedExternalProbeKey,
+  probeDashAccess,
   probeHindsightUi,
   pushSnapshotToDash,
   readKitRevisionsSummary,
   runOpsHealthCollector,
+  SYSTEM_SERVICES,
 } from "../../scripts/ops_health_snapshot.mjs";
 
 const HEALTHY_INPUT = {
@@ -50,7 +52,8 @@ const HEALTHY_INPUT = {
   services: [
     { scope: "system", name: "hindsight-ui.service", active: true, status: "active" },
     { scope: "system", name: "cloudflared.service", active: true, status: "active" },
-    { scope: "system", name: "openbot.service", active: true, status: "active" },
+    { scope: "system", name: "rakazo-home-socks.service", active: true, status: "active" },
+    { scope: "system", name: "rakazo-home-socks-bridge.service", active: true, status: "active" },
     { scope: "ubuntu", name: "agy-linear-runner.service", active: true, status: "active" },
     { scope: "linear", name: "agy-linear-runner.service", active: true, status: "active" },
   ],
@@ -462,6 +465,14 @@ test("runOpsHealthCollector persists external failureStreaks and mocks wx-notify
         }),
       };
     }
+    if (url.includes("dash.viblab.dev")) {
+      return {
+        status: 302,
+        headers: new Headers({
+          location: "https://example.cloudflareaccess.com/cdn-cgi/access/login/dash.viblab.dev",
+        }),
+      };
+    }
     if (url.includes("agy-linear.viblab.dev/health")) {
       if (failEziosWorker) {
         throw new Error("fetch failed");
@@ -616,4 +627,78 @@ test("runOpsHealthCollector persists external failureStreaks and mocks wx-notify
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("probeDashAccess and evaluateHealth guard dash.viblab.dev Cloudflare Access 302 gate", async () => {
+  const okRes = await probeDashAccess({
+    fetchImpl: async () => ({
+      status: 302,
+      headers: new Headers({
+        location: "https://example.cloudflareaccess.com/cdn-cgi/access/login/dash.viblab.dev",
+      }),
+    }),
+  });
+  assert.equal(okRes.url, "https://dash.viblab.dev/");
+  assert.equal(okRes.externalHttpStatus, 302);
+  assert.equal(okRes.accessGateOk, true);
+  assert.equal(okRes.accessBypassed, false);
+
+  const bypassRes = await probeDashAccess({
+    fetchImpl: async () => ({ status: 200, headers: new Headers() }),
+  });
+  assert.equal(bypassRes.accessGateOk, false);
+  assert.equal(bypassRes.accessBypassed, true);
+
+  const errRes = await probeDashAccess({
+    fetchImpl: async () => {
+      throw new Error("network timeout");
+    },
+  });
+  assert.equal(errRes.externalHttpStatus, 0);
+  assert.equal(errRes.accessGateOk, false);
+  assert.equal(errRes.accessBypassed, false);
+  assert.match(errRes.error || "", /timeout/);
+
+  const healthyEval = evaluateHealth({ ...HEALTHY_INPUT, dashAccess: okRes });
+  assert.equal(healthyEval.status, "ok");
+  assert.equal(healthyEval.dashAccess?.accessGateOk, true);
+  assert.equal(healthyEval.lights.find((l) => l.id === "access-gate")?.detail, "302 正常 (2/2)");
+
+  const bypassEval = evaluateHealth({ ...HEALTHY_INPUT, dashAccess: bypassRes });
+  assert.equal(bypassEval.status, "crit");
+  assert.ok(bypassEval.anomalies.some((a) => a.dedupeKey === "dash-access-bypass" && a.severity === "crit"));
+  assert.equal(bypassEval.lights.find((l) => l.id === "access-gate")?.state, "err");
+
+  const extErrEval = evaluateHealth({ ...HEALTHY_INPUT, dashAccess: errRes });
+  assert.equal(extErrEval.status, "crit");
+  assert.ok(extErrEval.anomalies.some((a) => a.dedupeKey === "dash-ui-external" && a.severity === "crit"));
+
+  assert.equal(isDebouncedExternalProbeKey("dash-ui-external"), true);
+  assert.equal(isDebouncedExternalProbeKey("dash-access-bypass"), false);
+});
+
+test("SYSTEM_SERVICES drops retired openbot.service and monitors Rakazo home-socks tunnel + bridge (PER-1338)", () => {
+  assert.ok(!SYSTEM_SERVICES.some((name) => /openbot/i.test(name)), "no openbot unit may remain monitored");
+  assert.ok(SYSTEM_SERVICES.includes("rakazo-home-socks.service"));
+  assert.ok(SYSTEM_SERVICES.includes("rakazo-home-socks-bridge.service"));
+
+  const tunnelDown = evaluateHealth({
+    ...HEALTHY_INPUT,
+    services: HEALTHY_INPUT.services.map((s) =>
+      s.name === "rakazo-home-socks.service" ? { ...s, active: false, status: "failed" } : s
+    ),
+  });
+  const anomaly = tunnelDown.anomalies.find((a) => a.dedupeKey === "svc-down:system:rakazo-home-socks.service");
+  assert.ok(anomaly, "rakazo-home-socks down must raise svc-down");
+  assert.equal(anomaly.severity, "warn");
+
+  const legacyOpenbotDown = evaluateHealth({
+    ...HEALTHY_INPUT,
+    services: [...HEALTHY_INPUT.services, { scope: "system", name: "openbot.service", active: false, status: "inactive" }],
+  });
+  assert.equal(
+    legacyOpenbotDown.anomalies.find((a) => a.dedupeKey === "svc-down:system:openbot.service")?.severity,
+    "warn",
+    "openbot.service is no longer crit-class"
+  );
 });
