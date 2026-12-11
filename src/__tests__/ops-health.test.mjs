@@ -12,6 +12,7 @@ import {
   pushSnapshotToDash,
   readKitRevisionsSummary,
   runOpsHealthCollector,
+  SYSTEM_SERVICES,
 } from "../../scripts/ops_health_snapshot.mjs";
 
 const HEALTHY_INPUT = {
@@ -51,7 +52,8 @@ const HEALTHY_INPUT = {
   services: [
     { scope: "system", name: "hindsight-ui.service", active: true, status: "active" },
     { scope: "system", name: "cloudflared.service", active: true, status: "active" },
-    { scope: "system", name: "openbot.service", active: true, status: "active" },
+    { scope: "system", name: "rakazo-home-socks.service", active: true, status: "active" },
+    { scope: "system", name: "rakazo-home-socks-bridge.service", active: true, status: "active" },
     { scope: "ubuntu", name: "agy-linear-runner.service", active: true, status: "active" },
     { scope: "linear", name: "agy-linear-runner.service", active: true, status: "active" },
   ],
@@ -673,4 +675,30 @@ test("probeDashAccess and evaluateHealth guard dash.viblab.dev Cloudflare Access
 
   assert.equal(isDebouncedExternalProbeKey("dash-ui-external"), true);
   assert.equal(isDebouncedExternalProbeKey("dash-access-bypass"), false);
+});
+
+test("SYSTEM_SERVICES drops retired openbot.service and monitors Rakazo home-socks tunnel + bridge (PER-1338)", () => {
+  assert.ok(!SYSTEM_SERVICES.some((name) => /openbot/i.test(name)), "no openbot unit may remain monitored");
+  assert.ok(SYSTEM_SERVICES.includes("rakazo-home-socks.service"));
+  assert.ok(SYSTEM_SERVICES.includes("rakazo-home-socks-bridge.service"));
+
+  const tunnelDown = evaluateHealth({
+    ...HEALTHY_INPUT,
+    services: HEALTHY_INPUT.services.map((s) =>
+      s.name === "rakazo-home-socks.service" ? { ...s, active: false, status: "failed" } : s
+    ),
+  });
+  const anomaly = tunnelDown.anomalies.find((a) => a.dedupeKey === "svc-down:system:rakazo-home-socks.service");
+  assert.ok(anomaly, "rakazo-home-socks down must raise svc-down");
+  assert.equal(anomaly.severity, "warn");
+
+  const legacyOpenbotDown = evaluateHealth({
+    ...HEALTHY_INPUT,
+    services: [...HEALTHY_INPUT.services, { scope: "system", name: "openbot.service", active: false, status: "inactive" }],
+  });
+  assert.equal(
+    legacyOpenbotDown.anomalies.find((a) => a.dedupeKey === "svc-down:system:openbot.service")?.severity,
+    "warn",
+    "openbot.service is no longer crit-class"
+  );
 });

@@ -78,12 +78,13 @@ export const DEFAULT_WORKERS = [
 export const SYSTEM_SERVICES = [
   "hindsight-ui.service",
   "cloudflared.service",
-  "openbot.service",
   "viblab-dash.service",
   "rakazo-api.service",
   "rakazo-worker.service",
   "rakazo-web.service",
   "rakazo-clawbot-bridge.service",
+  "rakazo-home-socks.service",
+  "rakazo-home-socks-bridge.service",
 ];
 
 async function defaultRunCmd(bin, args, { timeoutMs = 8000, env = process.env } = {}) {
@@ -569,7 +570,6 @@ export function evaluateHealth({
       const isCrit =
         s.name === "agy-linear-runner.service" ||
         s.name === "cloudflared.service" ||
-        s.name === "openbot.service" ||
         s.name === "hindsight-ui.service";
       pushAnomaly(
         `svc-down:${s.scope}:${s.name}`,
