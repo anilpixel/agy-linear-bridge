@@ -196,6 +196,8 @@ test("buildDispatchPrompt and buildGitHubFeedbackPrompt inject memory_context de
   );
   assert.ok(withPrefetch.includes("do NOT re-run `hindsight-mem context` on Turn 1"));
   assert.ok(withPrefetch.includes("--bank jianghu --doc-id wip-PER-1200"));
+  assert.ok(withPrefetch.includes("never store secrets, bugfixes/one-off debugging root causes"));
+  assert.ok(!withPrefetch.includes("--context <decision|wip|bugfix|conventions>"));
 
   const withoutPrefetch = buildDispatchPrompt({
     issueContext: { identifier: "PER-1201", title: "Cold start fallback" },
@@ -207,6 +209,7 @@ test("buildDispatchPrompt and buildGitHubFeedbackPrompt inject memory_context de
   assert.ok(
     withoutPrefetch.includes('hindsight-mem context "<task keywords>" --bank jianghu --format compact --budget low --max-tokens 1500 --fail-soft')
   );
+  assert.ok(!withoutPrefetch.includes("--context <decision|wip|bugfix|conventions>"));
 
   const ghPrompt = buildGitHubFeedbackPrompt({
     issueIdentifier: "PER-1200",
@@ -215,6 +218,8 @@ test("buildDispatchPrompt and buildGitHubFeedbackPrompt inject memory_context de
     feedback: { kind: "ci_failure", repo: "anilpixel/jianghu", name: "tests", conclusion: "failure" },
   });
   assert.ok(ghPrompt.includes("hindsight-mem retain --bank jianghu --doc-id wip-PER-1200"));
+  assert.ok(ghPrompt.includes("never store secrets or one-off bugfixes/debugging root causes"));
+  assert.ok(!ghPrompt.includes("--context <bugfix|conventions|wip>"));
 });
 
 test("templates/remote-env-setup.sh and scripts/sync_remote_env_setup.py enforce #12 hardening contracts", () => {

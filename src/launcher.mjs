@@ -195,8 +195,8 @@ export function buildDispatchPrompt({
     : null;
 
   const memoryGuideline = prefetchedMarkdown
-    ? `5. **Persistent Memory (\`hindsight-mem\`)**: The \`<memory_context>\` block above was prefetched from Hindsight (\`global\`${cleanMemoryBank ? ` + \`${cleanMemoryBank}\`` : ""}) — **do NOT re-run \`hindsight-mem context\` on Turn 1** unless you need a targeted \`recall\` for a different topic. Before sending your final \`response\` callback (or blocking \`elicitation\`), retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`
-    : `5. **Persistent Memory (\`hindsight-mem\`)**: If \`hindsight-mem\` is available, run \`hindsight-mem context "<task keywords>"${bankFlag} --format compact --budget low --max-tokens 1500 --fail-soft\` at task start. Before sending your final \`response\` callback (or blocking \`elicitation\`), retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`;
+    ? `5. **Persistent Memory (\`hindsight-mem\`)**: The \`<memory_context>\` block above was prefetched from Hindsight (\`global\`${cleanMemoryBank ? ` + \`${cleanMemoryBank}\`` : ""}) — **do NOT re-run \`hindsight-mem context\` on Turn 1** unless you need a targeted \`recall\` for a different topic. Before sending your final \`response\` callback (or blocking \`elicitation\`), retain any agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|conventions|preference> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets, bugfixes/one-off debugging root causes, or rules already in \`AGENTS.md\`).`
+    : `5. **Persistent Memory (\`hindsight-mem\`)**: If \`hindsight-mem\` is available, run \`hindsight-mem context "<task keywords>"${bankFlag} --format compact --budget low --max-tokens 1500 --fail-soft\` at task start. Before sending your final \`response\` callback (or blocking \`elicitation\`), retain any agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|conventions|preference> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets, bugfixes/one-off debugging root causes, or rules already in \`AGENTS.md\`).`;
 
   const lines = [
     `Work on Linear issue ${identifier}:`,
@@ -298,7 +298,7 @@ export function buildGitHubFeedbackPrompt({
 
   lines.push(
     "",
-    `> Memory: If this CI fix / PR review uncovers a non-obvious root cause or standing convention, retain it before final \`response\` via \`hindsight-mem retain${bankFlag} --doc-id wip-${cleanIdentifier} --context <bugfix|conventions|wip> "<concise summary>"\` (never store secrets).`
+    `> Memory: If this PR review establishes a standing convention, agreed decision, or cross-session WIP blocker, retain it before final \`response\` via \`hindsight-mem retain${bankFlag} --doc-id wip-${cleanIdentifier} --context <conventions|decision|wip> "<concise summary>"\` (never store secrets or one-off bugfixes/debugging root causes).`
   );
   lines.push(...buildCompactCallbackReminder(sessionCallback));
 
