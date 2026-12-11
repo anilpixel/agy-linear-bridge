@@ -11,6 +11,7 @@ import {
   normalizeModelSpec,
   parseModelDirective,
   resolveModelSelection,
+  resolveQuotaFallbackModel,
 } from "../model-selection.mjs";
 import { SessionStore } from "../store.mjs";
 
@@ -333,4 +334,113 @@ test("EventDispatcher forwards comment model selection on new launch and follow-
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("resolveQuotaFallbackModel falls back to alternate model group on exhausted quota while preserving explicit comment overrides", async () => {
+  const mockPool = (quotas) => ({
+    async probeAccountQuota(_account, group) {
+      return quotas[group] || { available: false, exhausted: false };
+    },
+  });
+
+  // 1. Old Gemini session (xhigh) falls back to Claude Opus 5.5 (clamped to high) when Gemini quota is 0%
+  const fallbackToClaude = await resolveQuotaFallbackModel({
+    modelChoice: { model: "gemini-4-neon-xhigh", effort: "xhigh", source: "session" },
+    account: { id: "anilpixel" },
+    accountPool: mockPool({
+      gemini: { available: true, exhausted: true, pctWeekly: 0 },
+      claude: { available: true, exhausted: false, pctWeekly: 43, pct5h: 85 },
+    }),
+    launcherConfig: { fallbackClaudeModel: "claude-opus-5-5-high" },
+    logger: { warn() {} },
+  });
+  assert.deepEqual(fallbackToClaude, {
+    model: "claude-opus-5-5-high",
+    effort: "high",
+    source: "quota-fallback",
+    fallbackFrom: "gemini-4-neon-xhigh",
+  });
+
+  // 2. Prefers launcherConfig.defaultModel when it already belongs to the alternate group
+  const preferDefault = await resolveQuotaFallbackModel({
+    modelChoice: { model: "gemini-4-neon-high", effort: "high", source: "session" },
+    account: { id: "anilpixel" },
+    accountPool: mockPool({
+      gemini: { available: true, exhausted: true },
+      claude: { available: true, exhausted: false },
+    }),
+    launcherConfig: { defaultModel: "claude-sonnet-5-5-high" },
+    logger: { warn() {} },
+  });
+  assert.equal(preferDefault.model, "claude-sonnet-5-5-high");
+  assert.equal(preferDefault.source, "quota-fallback");
+
+  // 3. Respects explicit per-comment model override even when that group is exhausted
+  const keepExplicitComment = await resolveQuotaFallbackModel({
+    modelChoice: { model: "gemini-4-neon-high", effort: "high", source: "comment" },
+    account: { id: "anilpixel" },
+    accountPool: mockPool({
+      gemini: { available: true, exhausted: true },
+      claude: { available: true, exhausted: false },
+    }),
+    logger: { warn() {} },
+  });
+  assert.equal(keepExplicitComment.model, "gemini-4-neon-high");
+  assert.equal(keepExplicitComment.source, "comment");
+
+  // 4. Keeps original model when current group still has quota or both groups are exhausted
+  const keepAvailable = await resolveQuotaFallbackModel({
+    modelChoice: { model: "gemini-4-neon-high", effort: "high", source: "session" },
+    account: { id: "ezios" },
+    accountPool: mockPool({
+      gemini: { available: true, exhausted: false, pctWeekly: 50 },
+      claude: { available: true, exhausted: false, pctWeekly: 80 },
+    }),
+    logger: { warn() {} },
+  });
+  assert.equal(keepAvailable.model, "gemini-4-neon-high");
+  assert.equal(keepAvailable.source, "session");
+
+  const keepWhenBothExhausted = await resolveQuotaFallbackModel({
+    modelChoice: { model: "gemini-4-neon-high", effort: "high", source: "session" },
+    account: { id: "anilpixel" },
+    accountPool: mockPool({
+      gemini: { available: true, exhausted: true },
+      claude: { available: true, exhausted: true },
+    }),
+    logger: { warn() {} },
+  });
+  assert.equal(keepWhenBothExhausted.model, "gemini-4-neon-high");
+  assert.equal(keepWhenBothExhausted.source, "session");
+
+  // 5. Single-account mode skips probe when quotaModelFallback is unset, and probes when true
+  let probeCount = 0;
+  const countingPool = {
+    async probeAccountQuota(_acc, group) {
+      probeCount += 1;
+      return group === "gemini"
+        ? { available: true, exhausted: true }
+        : { available: true, exhausted: false };
+    },
+  };
+  const skipped = await resolveQuotaFallbackModel({
+    modelChoice: { model: "gemini-4-neon-high", effort: "high", source: "session" },
+    account: null,
+    accountPool: countingPool,
+    launcherConfig: { quotaModelFallback: null },
+    logger: { warn() {} },
+  });
+  assert.equal(probeCount, 0);
+  assert.equal(skipped.model, "gemini-4-neon-high");
+
+  const enabledSingle = await resolveQuotaFallbackModel({
+    modelChoice: { model: "gemini-4-neon-high", effort: "high", source: "session" },
+    account: null,
+    accountPool: countingPool,
+    launcherConfig: { quotaModelFallback: true },
+    logger: { warn() {} },
+  });
+  assert.equal(probeCount, 2);
+  assert.equal(enabledSingle.model, "claude-opus-5-5-high");
+  assert.equal(enabledSingle.source, "quota-fallback");
 });

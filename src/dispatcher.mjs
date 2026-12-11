@@ -12,7 +12,7 @@ import {
   buildGitHubFeedbackPrompt,
 } from "./launcher.mjs";
 import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
-import { resolveModelSelection } from "./model-selection.mjs";
+import { resolveModelSelection, resolveQuotaFallbackModel } from "./model-selection.mjs";
 import { routeIssue } from "./router.mjs";
 import { KeyedQueue } from "./store.mjs";
 import { createSessionCallbackToken } from "./webhook.mjs";
@@ -233,7 +233,7 @@ export class EventDispatcher {
       sessionCallback,
     });
 
-    const modelChoice = resolveModelSelection({
+    const baseModelChoice = resolveModelSelection({
       commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
       launcherConfig: this.config.launcher,
       existingSession: existing,
@@ -241,6 +241,13 @@ export class EventDispatcher {
     });
 
     const sessionAccount = this.accountPool.resolveSessionAccount(existing.accountId);
+    const modelChoice = await resolveQuotaFallbackModel({
+      modelChoice: baseModelChoice,
+      account: sessionAccount,
+      accountPool: this.accountPool,
+      launcherConfig: this.config.launcher,
+      logger: this.logger,
+    });
 
     this.watcher?.stop(agentSessionId);
     const launchResult = await this.launcher.resume({
@@ -416,7 +423,7 @@ export class EventDispatcher {
       decision.project?.mode ||
       this.config.launcher.remoteMode;
 
-    const modelChoice = resolveModelSelection({
+    const baseModelChoice = resolveModelSelection({
       commentText: [event.promptBody, event.comment?.body, event.promptContext]
         .filter(Boolean)
         .join("\n\n"),
@@ -429,6 +436,7 @@ export class EventDispatcher {
       launcherConfig: this.config.launcher,
       isResume: false,
     });
+    let modelChoice = baseModelChoice;
 
     const accountDirective = parseAccountDirective({
       texts: [
@@ -440,7 +448,7 @@ export class EventDispatcher {
       ],
       labels: issueContext?.labels?.nodes || issueContext?.labels || [],
     });
-    const modelGroup = inferModelGroup(modelChoice.model);
+    const modelGroup = inferModelGroup(baseModelChoice.model);
 
     let selectedAccount = null;
     let remoteProject = fallbackRemoteProject;
@@ -467,6 +475,14 @@ export class EventDispatcher {
           `No target Remote Project configured for matched route (${decision.project?.name || decision.project?.key || "unknown"})`
         );
       }
+
+      modelChoice = await resolveQuotaFallbackModel({
+        modelChoice: baseModelChoice,
+        account: selectedAccount,
+        accountPool: this.accountPool,
+        launcherConfig: this.config.launcher,
+        logger: this.logger,
+      });
 
       try {
         launchResult = await this.launcher.launchNew({
@@ -734,11 +750,22 @@ export class EventDispatcher {
         });
 
         const ciAccount = this.accountPool.resolveSessionAccount(latest.accountId);
+        const ciModel = await resolveQuotaFallbackModel({
+          modelChoice: resolveModelSelection({
+            launcherConfig: this.config.launcher,
+            existingSession: latest,
+            isResume: true,
+          }),
+          account: ciAccount,
+          accountPool: this.accountPool,
+          launcherConfig: this.config.launcher,
+          logger: this.logger,
+        });
         const launchResult = await this.launcher.resume({
           conversationId: latest.agyConversationId,
           mode: latest.resolvedMode || this.config.launcher.remoteMode,
-          ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
-          ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
+          ...(ciModel.model ? { model: ciModel.model } : {}),
+          ...(ciModel.effort ? { effort: ciModel.effort } : {}),
           ...(ciAccount ? { account: ciAccount } : {}),
           issueIdentifier: latest.issueIdentifier || agentSessionId,
           prompt,
@@ -748,6 +775,8 @@ export class EventDispatcher {
         this.sessionStore.upsert(agentSessionId, {
           agyConversationId: convId,
           ...(ciAccount ? { accountId: ciAccount.id, accountEmail: ciAccount.email || null } : {}),
+          ...(ciModel.model ? { resolvedModel: ciModel.model } : {}),
+          ...(ciModel.effort ? { resolvedEffort: ciModel.effort } : {}),
           ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
           ...(branchName ? { prBranch: branchName } : {}),
           ciFixAttempts: attempts,
@@ -817,11 +846,22 @@ export class EventDispatcher {
         });
 
         const reviewAccount = this.accountPool.resolveSessionAccount(latest.accountId);
+        const reviewModel = await resolveQuotaFallbackModel({
+          modelChoice: resolveModelSelection({
+            launcherConfig: this.config.launcher,
+            existingSession: latest,
+            isResume: true,
+          }),
+          account: reviewAccount,
+          accountPool: this.accountPool,
+          launcherConfig: this.config.launcher,
+          logger: this.logger,
+        });
         const launchResult = await this.launcher.resume({
           conversationId: latest.agyConversationId,
           mode: latest.resolvedMode || this.config.launcher.remoteMode,
-          ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
-          ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
+          ...(reviewModel.model ? { model: reviewModel.model } : {}),
+          ...(reviewModel.effort ? { effort: reviewModel.effort } : {}),
           ...(reviewAccount ? { account: reviewAccount } : {}),
           issueIdentifier: latest.issueIdentifier || agentSessionId,
           prompt,
@@ -837,6 +877,8 @@ export class EventDispatcher {
           ...(reviewAccount
             ? { accountId: reviewAccount.id, accountEmail: reviewAccount.email || null }
             : {}),
+          ...(reviewModel.model ? { resolvedModel: reviewModel.model } : {}),
+          ...(reviewModel.effort ? { resolvedEffort: reviewModel.effort } : {}),
           ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
           prUrl: ghEvent.prUrl,
           prRepo: ghEvent.repo,

@@ -17,7 +17,7 @@ import {
   RemoteAgentLauncher,
 } from "./launcher.mjs";
 import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
-import { resolveModelSelection } from "./model-selection.mjs";
+import { resolveModelSelection, resolveQuotaFallbackModel } from "./model-selection.mjs";
 import {
   compactTriageStateSnapshot,
   computeTriageStateSignature,
@@ -752,7 +752,7 @@ export class EdgeRunner {
         sessionCallback,
       });
 
-      const modelChoice = resolveModelSelection({
+      const baseModelChoice = resolveModelSelection({
         commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
         launcherConfig: this.config.launcher,
         existingSession: existing,
@@ -763,6 +763,14 @@ export class EdgeRunner {
       if (sessionAccount && jobId) {
         this.activeAccountByJob.set(String(jobId), sessionAccount.id);
       }
+
+      const modelChoice = await resolveQuotaFallbackModel({
+        modelChoice: baseModelChoice,
+        account: sessionAccount,
+        accountPool: this.accountPool,
+        launcherConfig: this.config.launcher,
+        logger: this.logger,
+      });
 
       this.watcher.stop(agentSessionId);
       const launchResult = await this.launcher.resume({
@@ -1092,7 +1100,7 @@ export class EdgeRunner {
       decision.project?.mode ||
       this.config.launcher.remoteMode;
 
-    const modelChoice = resolveModelSelection({
+    const baseModelChoice = resolveModelSelection({
       commentText: [event.promptBody, event.comment?.body, event.promptContext]
         .filter(Boolean)
         .join("\n\n"),
@@ -1105,6 +1113,7 @@ export class EdgeRunner {
       launcherConfig: this.config.launcher,
       isResume: false,
     });
+    let modelChoice = baseModelChoice;
 
     const accountDirective = parseAccountDirective({
       texts: [
@@ -1116,7 +1125,7 @@ export class EdgeRunner {
       ],
       labels: issueContext?.labels?.nodes || issueContext?.labels || [],
     });
-    const modelGroup = inferModelGroup(modelChoice.model);
+    const modelGroup = inferModelGroup(baseModelChoice.model);
 
     let selectedAccount = null;
     let remoteProject = fallbackRemoteProject;
@@ -1146,6 +1155,14 @@ export class EdgeRunner {
           `No target Remote Project configured for matched route (${decision.project?.name || decision.project?.key || "unknown"})`
         );
       }
+
+      modelChoice = await resolveQuotaFallbackModel({
+        modelChoice: baseModelChoice,
+        account: selectedAccount,
+        accountPool: this.accountPool,
+        launcherConfig: this.config.launcher,
+        logger: this.logger,
+      });
 
       try {
         launchResult = await this.launcher.launchNew({
@@ -1405,10 +1422,17 @@ export class EdgeRunner {
     if (feedbackAccount && jobId) {
       this.activeAccountByJob.set(String(jobId), feedbackAccount.id);
     }
-    const feedbackModel = resolveModelSelection({
+    const baseFeedbackModel = resolveModelSelection({
       launcherConfig: this.config.launcher,
       existingSession: existing,
       isResume: true,
+    });
+    const feedbackModel = await resolveQuotaFallbackModel({
+      modelChoice: baseFeedbackModel,
+      account: feedbackAccount,
+      accountPool: this.accountPool,
+      launcherConfig: this.config.launcher,
+      logger: this.logger,
     });
     const launchResult = await this.launcher.resume({
       conversationId: existing.agyConversationId,
@@ -1426,6 +1450,8 @@ export class EdgeRunner {
       ...(feedbackAccount
         ? { accountId: feedbackAccount.id, accountEmail: feedbackAccount.email || null }
         : {}),
+      ...(feedbackModel.model ? { resolvedModel: feedbackModel.model } : {}),
+      ...(feedbackModel.effort ? { resolvedEffort: feedbackModel.effort } : {}),
       ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
       ...(branchName ? { prBranch: branchName } : {}),
       status: sessionCallback ? "active" : "resumed",

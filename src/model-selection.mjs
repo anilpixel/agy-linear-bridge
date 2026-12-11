@@ -327,3 +327,106 @@ export function resolveModelSelection({
     source: chosenEffort ? "effort-only" : null,
   };
 }
+
+export const DEFAULT_FALLBACK_CLAUDE_MODEL = "claude-opus-5-5-high";
+export const DEFAULT_FALLBACK_GEMINI_MODEL = "gemini-4-neon-high";
+
+function inferModelQuotaGroup(modelSpec = "") {
+  const lower = String(modelSpec || "").trim().toLowerCase();
+  if (lower.includes("claude") || lower.includes("opus") || lower.includes("sonnet")) {
+    return "claude";
+  }
+  return "gemini";
+}
+
+/**
+ * When the resolved model's quota group is exhausted on the target account and the alternate group
+ * still has quota available, automatically switch to the alternate group's fallback model.
+ * Explicit per-comment `[model: ...]` overrides (`source === "comment"`) are preserved as-is.
+ */
+export async function resolveQuotaFallbackModel({
+  modelChoice,
+  account = null,
+  accountPool = null,
+  launcherConfig = null,
+  logger = console,
+} = {}) {
+  const choice =
+    modelChoice && typeof modelChoice === "object"
+      ? modelChoice
+      : { model: "", effort: "", source: null };
+
+  if (choice.source === "comment") {
+    return choice;
+  }
+  if (!accountPool || typeof accountPool.probeAccountQuota !== "function") {
+    return choice;
+  }
+
+  const rawFlag = launcherConfig?.quotaModelFallback;
+  if (rawFlag === false) {
+    return choice;
+  }
+
+  const targetAccount =
+    account ||
+    (rawFlag === true
+      ? { id: "default", email: "", agyBin: launcherConfig?.agyBin || "" }
+      : null);
+  if (!targetAccount) {
+    return choice;
+  }
+
+  const currentGroup = inferModelQuotaGroup(choice.model || launcherConfig?.defaultModel || "");
+  const alternateGroup = currentGroup === "gemini" ? "claude" : "gemini";
+
+  let currentQuota;
+  try {
+    currentQuota = await accountPool.probeAccountQuota(targetAccount, currentGroup);
+  } catch {
+    return choice;
+  }
+  if (!currentQuota?.available || !currentQuota.exhausted) {
+    return choice;
+  }
+
+  let alternateQuota;
+  try {
+    alternateQuota = await accountPool.probeAccountQuota(targetAccount, alternateGroup);
+  } catch {
+    return choice;
+  }
+  if (!alternateQuota?.available || alternateQuota.exhausted) {
+    return choice;
+  }
+
+  const configuredDefault = String(launcherConfig?.defaultModel || "").trim();
+  const rawFallback =
+    (configuredDefault && inferModelQuotaGroup(configuredDefault) === alternateGroup
+      ? configuredDefault
+      : "") ||
+    (alternateGroup === "claude"
+      ? String(launcherConfig?.fallbackClaudeModel || DEFAULT_FALLBACK_CLAUDE_MODEL).trim()
+      : String(launcherConfig?.fallbackGeminiModel || DEFAULT_FALLBACK_GEMINI_MODEL).trim());
+
+  const suffixMatch = rawFallback.match(/-(low|medium|high|xhigh)$/);
+  const baseEffort = choice.effort || launcherConfig?.defaultEffort || "";
+  const clampedEffort =
+    alternateGroup === "claude" && (baseEffort === "xhigh" || baseEffort === "max")
+      ? "high"
+      : baseEffort;
+  const norm = normalizeModelSpec(rawFallback, suffixMatch ? suffixMatch[1] : clampedEffort);
+  if (!norm.model) {
+    return choice;
+  }
+
+  logger?.warn?.(
+    `[model] Quota exhausted for group=${currentGroup} on account=${targetAccount.id || "default"}; falling back model ${choice.model || "default"} -> ${norm.model} (altGroup=${alternateGroup})`
+  );
+  return {
+    model: norm.model,
+    effort: norm.effort,
+    source: "quota-fallback",
+    fallbackFrom: choice.model || null,
+  };
+}

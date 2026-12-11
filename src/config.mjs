@@ -314,6 +314,12 @@ export function loadConfig(
       remoteMode: env.AGY_REMOTE_MODE || projectsConfig.defaultMode || "accept-edits",
       defaultModel: String(env.AGY_DEFAULT_MODEL || projectsConfig.defaultModel || "").trim(),
       defaultEffort: String(env.AGY_DEFAULT_EFFORT || projectsConfig.defaultEffort || "").trim(),
+      fallbackClaudeModel: String(env.AGY_FALLBACK_CLAUDE_MODEL || "claude-opus-5-5-high").trim(),
+      fallbackGeminiModel: String(env.AGY_FALLBACK_GEMINI_MODEL || "gemini-4-neon-high").trim(),
+      quotaModelFallback:
+        env.AGY_QUOTA_MODEL_FALLBACK === undefined || env.AGY_QUOTA_MODEL_FALLBACK === ""
+          ? null
+          : env.AGY_QUOTA_MODEL_FALLBACK !== "false",
       maxConcurrentLaunches: Number.isFinite(maxConcurrentLaunches) ? maxConcurrentLaunches : 2,
       detachMode: env.LAUNCH_DETACH_MODE !== "false",
       agyBin: env.AGY_BIN || "agy",
