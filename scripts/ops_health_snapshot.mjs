@@ -5,7 +5,7 @@
  * - Runs fast (<2s) checks against both Cloudflare Workers, Oracle systemd units,
  *   local/external Hindsight UI + Cloudflare Access gate, and Hindsight Cloud Run API.
  * - Runs 6-hour cached parity checks (git SHA, agy/hindsight-mem versions, agy pin,
- *   gh auth status, XHigh effort, projects.json counts, disk/RAM, kit-revisions.jsonl).
+ *   gh auth status, High/XHigh effort, projects.json counts, disk/RAM, kit-revisions.jsonl).
  * - Pushes sanitized non-secret JSON to local viblab-dash (`POST http://127.0.0.1:8099/api/ops-health`)
  *   authenticated via `/etc/viblab-ops/push.token` (`X-Ops-Token`).
  * - Emits deduplicated alerts via `/usr/local/bin/wx-notify` (15m crit / 60m warn cooldown + RESOLVED,
@@ -427,6 +427,15 @@ export async function collectHostResources(runCmd = defaultRunCmd) {
   return { diskPct, diskAvailGb, memAvailGb, memTotalGb };
 }
 
+/**
+ * Accept High, XHigh, or Max effort in `settings.json` `model` (e.g. "Gemini 4 Neon (High)",
+ * "Gemini 4 Neon (XHigh)", "Claude Opus 5.5 (High)", "gemini-4-neon-high", "claude-opus-5-5-high").
+ * Default model is High and quota fallback switches Gemini -> Claude Opus 5.5 (High), which has no XHigh tier.
+ */
+export function isHighOrAboveEffortModel(model = "") {
+  return /\b(?:x?high|max)\b/i.test(String(model || "").trim());
+}
+
 export async function collectParitySnapshot(runCmd = defaultRunCmd, nowIso = new Date().toISOString()) {
   const [
     ghUbuntu,
@@ -465,9 +474,13 @@ export async function collectParitySnapshot(runCmd = defaultRunCmd, nowIso = new
   const hindsightMemVersion = { ubuntu: cleanVer(hsUbuntu.stdout), linear: cleanVer(hsLinear.stdout) };
   const gitSha = { ubuntu: shaUbuntu.ok ? shaUbuntu.stdout : null, linear: shaLinear.ok ? shaLinear.stdout : null };
   const ghAuthOk = { ubuntu: ghUbuntu.ok, linear: ghLinear.ok };
-  const effortXHigh = {
-    ubuntu: /xhigh/i.test(ubuntuSettings.stdout),
-    linear: /xhigh/i.test(linearSettings.stdout),
+  const defaultModel = {
+    ubuntu: String(ubuntuSettings.stdout || "").trim() || null,
+    linear: String(linearSettings.stdout || "").trim() || null,
+  };
+  const effortHighOrAbove = {
+    ubuntu: isHighOrAboveEffortModel(defaultModel.ubuntu),
+    linear: isHighOrAboveEffortModel(defaultModel.linear),
   };
   const projectsCount = { ubuntu: parseCount(ubuntuProj), linear: parseCount(linearProj) };
   const agyPinned = etcEnvPin.ok;
@@ -476,8 +489,8 @@ export async function collectParitySnapshot(runCmd = defaultRunCmd, nowIso = new
     agyPinned &&
       ghAuthOk.ubuntu &&
       ghAuthOk.linear &&
-      effortXHigh.ubuntu &&
-      effortXHigh.linear &&
+      effortHighOrAbove.ubuntu &&
+      effortHighOrAbove.linear &&
       gitSha.ubuntu &&
       gitSha.ubuntu === gitSha.linear &&
       agyVersion.ubuntu &&
@@ -496,7 +509,9 @@ export async function collectParitySnapshot(runCmd = defaultRunCmd, nowIso = new
     hindsightMemVersion,
     gitSha,
     ghAuthOk,
-    effortXHigh,
+    defaultModel,
+    effortHighOrAbove,
+    effortXHigh: effortHighOrAbove,
     projectsCount,
   };
 }
@@ -666,12 +681,13 @@ export function evaluateHealth({
         "检查并统一双账号 agy 二进制版本"
       );
     }
-    if (!parity.effortXHigh?.ubuntu || !parity.effortXHigh?.linear) {
+    const effortOk = parity.effortHighOrAbove ?? parity.effortXHigh;
+    if (effortOk && (!effortOk.ubuntu || !effortOk.linear)) {
       pushAnomaly(
         "parity-effort",
         "warn",
-        `双账号默认推理档位偏离 XHigh (ubuntu=${parity.effortXHigh?.ubuntu}, linear=${parity.effortXHigh?.linear})`,
-        "检查双账号 settings.json model 设置"
+        `双账号默认推理档位低于 High (ubuntu=${effortOk.ubuntu}, linear=${effortOk.linear})`,
+        "检查双账号 settings.json model 设置（需为 High 或 XHigh）"
       );
     }
   }

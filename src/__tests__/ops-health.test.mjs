@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  collectParitySnapshot,
   computeAlertNotifications,
   evaluateHealth,
   isDebouncedExternalProbeKey,
+  isHighOrAboveEffortModel,
   probeDashAccess,
   probeHindsightUi,
   pushSnapshotToDash,
@@ -701,4 +703,63 @@ test("SYSTEM_SERVICES drops retired openbot.service and monitors Rakazo home-soc
     "warn",
     "openbot.service is no longer crit-class"
   );
+});
+
+test("isHighOrAboveEffortModel and collectParitySnapshot allow High/XHigh (incl. Claude Opus fallback) and warn below High", async () => {
+  assert.equal(isHighOrAboveEffortModel("Claude Opus 5.5 (High)"), true);
+  assert.equal(isHighOrAboveEffortModel("Gemini 4 Neon (High)"), true);
+  assert.equal(isHighOrAboveEffortModel("Gemini 4 Neon (XHigh)"), true);
+  assert.equal(isHighOrAboveEffortModel("gemini-4-neon-high"), true);
+  assert.equal(isHighOrAboveEffortModel("claude-opus-5-5-high"), true);
+  assert.equal(isHighOrAboveEffortModel("Gemini 4 Neon (Max)"), true);
+  assert.equal(isHighOrAboveEffortModel("Gemini 4 Neon (Medium)"), false);
+  assert.equal(isHighOrAboveEffortModel("Gemini 4 Neon (Low)"), false);
+  assert.equal(isHighOrAboveEffortModel(""), false);
+
+  const makeMockRunCmd = (ubuntuModel, linearModel) => async (bin, args) => {
+    const joined = `${bin} ${args.join(" ")}`;
+    if (joined.includes("gh auth status")) return { ok: true, stdout: "ok", stderr: "" };
+    if (joined.includes("rev-parse --short HEAD")) return { ok: true, stdout: "c4f1e91", stderr: "" };
+    if (joined.includes("/agy --version")) return { ok: true, stdout: "1.5.29", stderr: "" };
+    if (joined.includes("hindsight-mem --version")) return { ok: true, stdout: "hindsight-mem 3.0.1", stderr: "" };
+    if (joined.includes("AGY_CLI_DISABLE_AUTO_UPDATE=1")) return { ok: true, stdout: "", stderr: "" };
+    if (joined.includes("projects.json")) return { ok: true, stdout: joined.includes("/home/linear/") ? "16" : "17", stderr: "" };
+    if (joined.includes("settings.json")) {
+      return {
+        ok: true,
+        stdout: joined.includes("/home/linear/") ? linearModel : ubuntuModel,
+        stderr: "",
+      };
+    }
+    return { ok: true, stdout: "", stderr: "" };
+  };
+
+  const parityHigh = await collectParitySnapshot(
+    makeMockRunCmd("Claude Opus 5.5 (High)", "Gemini 4 Neon (High)"),
+    "2026-12-11T15:00:00.000Z"
+  );
+  assert.equal(parityHigh.inSync, true);
+  assert.deepEqual(parityHigh.effortHighOrAbove, { ubuntu: true, linear: true });
+  assert.deepEqual(parityHigh.effortXHigh, { ubuntu: true, linear: true });
+  assert.deepEqual(parityHigh.defaultModel, {
+    ubuntu: "Claude Opus 5.5 (High)",
+    linear: "Gemini 4 Neon (High)",
+  });
+  const evalHigh = evaluateHealth({ ...HEALTHY_INPUT, parity: parityHigh });
+  assert.equal(evalHigh.status, "ok");
+  assert.equal(evalHigh.anomalies.length, 0);
+  assert.equal(evalHigh.lights.find((l) => l.id === "parity")?.state, "ok");
+
+  const parityLow = await collectParitySnapshot(
+    makeMockRunCmd("Gemini 4 Neon (Medium)", "Claude Opus 5.5 (High)"),
+    "2026-12-11T15:00:00.000Z"
+  );
+  assert.equal(parityLow.inSync, false);
+  assert.deepEqual(parityLow.effortHighOrAbove, { ubuntu: false, linear: true });
+  const evalLow = evaluateHealth({ ...HEALTHY_INPUT, parity: parityLow });
+  assert.equal(evalLow.status, "warn");
+  const effortAnomaly = evalLow.anomalies.find((a) => a.dedupeKey === "parity-effort");
+  assert.ok(effortAnomaly, "medium/low effort must still raise parity-effort warn");
+  assert.match(effortAnomaly.summary, /低于 High/);
+  assert.equal(evalLow.lights.find((l) => l.id === "parity")?.state, "warn");
 });
