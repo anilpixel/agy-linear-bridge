@@ -71,9 +71,12 @@ function readStreakCount(entry) {
 }
 
 export const DEFAULT_WORKERS = [
-  { id: "edge-ezios", label: "Edge Anilpixel", name: "agy-linear-bridge", url: "https://agy-linear.viblab.dev/health" },
-  { id: "edge-lina", label: "Edge Lina", name: "agy-linear-linear", url: "https://agy-linear-linear.viblab.dev/health" },
+  { id: "edge-ezios", label: "Edge Anilpixel", name: "agy-linear-bridge", provider: "linear", url: "https://agy-linear.viblab.dev/health" },
+  { id: "edge-lina", label: "Edge Lina", name: "agy-linear-linear", provider: "linear", url: "https://agy-linear-linear.viblab.dev/health" },
+  { id: "edge-specflow", label: "Edge SpecFlow", name: "agy-specflow-bridge", provider: "specflow", url: "https://agy-specflow.viblab.dev/health" },
 ];
+
+export const SPECFLOW_RECONCILE_MAX_AGE_MS = 45 * 60 * 1000;
 
 export const SYSTEM_SERVICES = [
   "hindsight-ui.service",
@@ -173,15 +176,25 @@ export async function probeWorker(worker, fetchImpl = fetch, timeoutMs = 8000) {
     } catch {
       data = null;
     }
+    const provider =
+      worker.provider || (data?.provider === "specflow" ? "specflow" : "linear");
     return {
       id: worker.id,
       label: worker.label,
       name: worker.name,
+      provider,
       url: worker.url,
       httpStatus: res.status,
       ok: res.ok && data?.ok === true,
       hasToken: Boolean(data?.hasToken),
       pmWebhookConfigured: Boolean(data?.pmWebhookConfigured),
+      specflowConfigured:
+        provider === "specflow" ? data?.specflowConfigured !== false : Boolean(data?.specflowConfigured),
+      webhookConfigured: Boolean(data?.webhookConfigured),
+      githubWebhookConfigured: Boolean(data?.githubWebhookConfigured),
+      lastReconcileAt: data?.lastReconcileAt || null,
+      staleWorkItemsCount: Number(data?.staleWorkItemsCount || 0),
+      stuckSessionsCount: Number(data?.stuckSessionsCount || 0),
       runnerOnline: Boolean(data?.runnerOnline),
       runnerLastSeenAt: data?.runnerLastSeenAt || null,
       pendingJobsCount: Number(data?.pendingJobsCount || 0),
@@ -190,15 +203,23 @@ export async function probeWorker(worker, fetchImpl = fetch, timeoutMs = 8000) {
       latencyMs: Date.now() - t0,
     };
   } catch (err) {
+    const provider = worker.provider || (worker.id === "edge-specflow" ? "specflow" : "linear");
     return {
       id: worker.id,
       label: worker.label,
       name: worker.name,
+      provider,
       url: worker.url,
       httpStatus: 0,
       ok: false,
       hasToken: false,
       pmWebhookConfigured: false,
+      specflowConfigured: false,
+      webhookConfigured: false,
+      githubWebhookConfigured: false,
+      lastReconcileAt: null,
+      staleWorkItemsCount: 0,
+      stuckSessionsCount: 0,
       runnerOnline: false,
       runnerLastSeenAt: null,
       pendingJobsCount: 0,
@@ -337,6 +358,17 @@ export async function probeSystemdServices(runCmd = defaultRunCmd) {
     }).then((r) => ({
       scope: "ubuntu",
       name: "agy-linear-runner.service",
+      active: r.stdout === "active",
+      status: r.stdout || "inactive",
+    }))
+  );
+  checks.push(
+    runCmd("systemctl", ["--user", "is-active", "agy-specflow-runner.service"], {
+      timeoutMs: 3000,
+      env: { ...process.env, XDG_RUNTIME_DIR: `/run/user/${ubuntuUid}` },
+    }).then((r) => ({
+      scope: "ubuntu",
+      name: "agy-specflow-runner.service",
       active: r.stdout === "active",
       status: r.stdout || "inactive",
     }))
@@ -536,7 +568,12 @@ export function evaluateHealth({
     anomalies.push({ dedupeKey, severity, summary, suggestedAction });
   };
 
+  const collectedMs = Date.parse(collectedAt || "") || Date.now();
+  const isSpecFlowWorker = (w) =>
+    Boolean(w && (w.provider === "specflow" || w.id === "edge-specflow" || w.name === "agy-specflow-bridge"));
+
   for (const w of workers) {
+    const specflow = isSpecFlowWorker(w);
     if (!w.ok) {
       pushAnomaly(
         `worker-down:${w.name}`,
@@ -546,29 +583,68 @@ export function evaluateHealth({
       );
       continue;
     }
-    if (!w.hasToken) {
-      pushAnomaly(
-        `worker-token:${w.name}`,
-        "crit",
-        `Worker ${w.name} 缺少 Linear OAuth Token`,
-        `访问 ${w.url.replace(/\/health$/, "/oauth/start")} 重新授权`
-      );
-    }
-    if (!w.runnerOnline) {
-      pushAnomaly(
-        `runner-offline:${w.name}`,
-        "crit",
-        `Worker ${w.name} 报告 Runner 离线`,
-        `检查 Oracle 对应用户的 agy-linear-runner.service 状态`
-      );
-    }
-    if (!w.pmWebhookConfigured) {
-      pushAnomaly(
-        `pm-webhook-missing:${w.name}`,
-        "warn",
-        `Worker ${w.name} 未配置 PM Webhook`,
-        `检查 .env* 并同步部署 PM_WEBHOOK_* 密钥`
-      );
+    if (specflow) {
+      if (w.specflowConfigured === false) {
+        pushAnomaly(
+          `specflow-config:${w.name}`,
+          "crit",
+          `Worker ${w.name} 缺少 SpecFlow API 配置`,
+          `检查 Cloudflare Worker ${w.name} 的 SPECFLOW_API_URL 与 SPECFLOW_API_KEY`
+        );
+      }
+      if (!w.runnerOnline) {
+        pushAnomaly(
+          `runner-offline:${w.name}`,
+          "crit",
+          `Worker ${w.name} 报告 Runner 离线`,
+          `检查 Oracle ubuntu 用户的 agy-specflow-runner.service 状态`
+        );
+      }
+      const reconcileMs = Date.parse(w.lastReconcileAt || "");
+      if (!w.lastReconcileAt || !Number.isFinite(reconcileMs) || collectedMs - reconcileMs > SPECFLOW_RECONCILE_MAX_AGE_MS) {
+        const detail = w.lastReconcileAt
+          ? `lastReconcileAt=${w.lastReconcileAt}`
+          : "尚未记录 lastReconcileAt";
+        pushAnomaly(
+          `specflow-reconcile-stale:${w.name}`,
+          "warn",
+          `Worker ${w.name} 15 分钟定时对账超时 (${detail})`,
+          `检查 Cloudflare Worker ${w.name} Cron 触发器 (*/15 * * * *) 与执行日志`
+        );
+      }
+      if (Number(w.staleWorkItemsCount || 0) > 0) {
+        pushAnomaly(
+          `specflow-stale-items:${w.name}`,
+          "warn",
+          `SpecFlow 存在 ${w.staleWorkItemsCount} 个超过 24 小时未关闭的机器人指派工单`,
+          `检查 SpecFlow 滞留工单（awaiting_clarification / in-review / in-progress）`
+        );
+      }
+    } else {
+      if (!w.hasToken) {
+        pushAnomaly(
+          `worker-token:${w.name}`,
+          "crit",
+          `Worker ${w.name} 缺少 Linear OAuth Token`,
+          `访问 ${w.url.replace(/\/health$/, "/oauth/start")} 重新授权`
+        );
+      }
+      if (!w.runnerOnline) {
+        pushAnomaly(
+          `runner-offline:${w.name}`,
+          "crit",
+          `Worker ${w.name} 报告 Runner 离线`,
+          `检查 Oracle 对应用户的 agy-linear-runner.service 状态`
+        );
+      }
+      if (!w.pmWebhookConfigured) {
+        pushAnomaly(
+          `pm-webhook-missing:${w.name}`,
+          "warn",
+          `Worker ${w.name} 未配置 PM Webhook`,
+          `检查 .env* 并同步部署 PM_WEBHOOK_* 密钥`
+        );
+      }
     }
     if (w.pendingJobsCount >= 10) {
       pushAnomaly(
@@ -584,6 +660,7 @@ export function evaluateHealth({
     if (!s.active) {
       const isCrit =
         s.name === "agy-linear-runner.service" ||
+        s.name === "agy-specflow-runner.service" ||
         s.name === "cloudflared.service" ||
         s.name === "hindsight-ui.service";
       pushAnomaly(
@@ -705,7 +782,10 @@ export function evaluateHealth({
 
   const ezioW = workers[0];
   const linaW = workers[1];
-  const runnerSvcs = services.filter((s) => s.name === "agy-linear-runner.service");
+  const specflowW = workers.find((w) => isSpecFlowWorker(w)) || null;
+  const runnerSvcs = services.filter(
+    (s) => s.name === "agy-linear-runner.service" || s.name === "agy-specflow-runner.service"
+  );
   const runnersActive = runnerSvcs.filter((s) => s.active).length;
 
   const workerLight = (w, fallbackId, fallbackLabel) => ({
@@ -715,9 +795,32 @@ export function evaluateHealth({
     detail: !w ? "未探测" : w.ok ? `${w.httpStatus} · ${w.projectsCount} proj` : `HTTP ${w.httpStatus}`,
   });
 
+  const specflowLight = (w) => {
+    const reconcileMs = Date.parse(w.lastReconcileAt || "");
+    const reconcileFresh =
+      Boolean(w.lastReconcileAt) &&
+      Number.isFinite(reconcileMs) &&
+      collectedMs - reconcileMs <= SPECFLOW_RECONCILE_MAX_AGE_MS;
+    const isOk =
+      w.ok &&
+      w.specflowConfigured !== false &&
+      w.runnerOnline &&
+      reconcileFresh &&
+      Number(w.staleWorkItemsCount || 0) === 0;
+    return {
+      id: w.id || "edge-specflow",
+      label: w.label || "Edge SpecFlow",
+      state: isOk ? "ok" : w.ok ? "warn" : "err",
+      detail: w.ok
+        ? `${w.httpStatus} · ${w.projectsCount} proj${Number(w.staleWorkItemsCount || 0) > 0 ? ` · ${w.staleWorkItemsCount} stale` : ""}`
+        : `HTTP ${w.httpStatus}`,
+    };
+  };
+
   const lights = [
     workerLight(ezioW, "edge-ezios", "Edge Ezios"),
     workerLight(linaW, "edge-lina", "Edge Lina"),
+    ...(specflowW ? [specflowLight(specflowW)] : []),
     {
       id: "runners",
       label: "Runners",

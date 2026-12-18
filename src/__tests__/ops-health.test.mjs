@@ -6,11 +6,14 @@ import test from "node:test";
 import {
   collectParitySnapshot,
   computeAlertNotifications,
+  DEFAULT_WORKERS,
   evaluateHealth,
   isDebouncedExternalProbeKey,
   isHighOrAboveEffortModel,
   probeDashAccess,
   probeHindsightUi,
+  probeSystemdServices,
+  probeWorker,
   pushSnapshotToDash,
   readKitRevisionsSummary,
   runOpsHealthCollector,
@@ -508,6 +511,26 @@ test("runOpsHealthCollector persists external failureStreaks and mocks wx-notify
         }),
       };
     }
+    if (url.includes("agy-specflow.viblab.dev/health")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          provider: "specflow",
+          specflowConfigured: true,
+          webhookConfigured: true,
+          githubWebhookConfigured: true,
+          runnerOnline: true,
+          pendingJobsCount: 0,
+          projectsCount: 2,
+          activeWatchers: 0,
+          lastReconcileAt: new Date(baseNow + 70 * 60_000).toISOString(),
+          staleWorkItemsCount: 0,
+          stuckSessionsCount: 0,
+        }),
+      };
+    }
     throw new Error(`unexpected fetch URL in test: ${url}`);
   };
 
@@ -762,4 +785,82 @@ test("isHighOrAboveEffortModel and collectParitySnapshot allow High/XHigh (incl.
   assert.ok(effortAnomaly, "medium/low effort must still raise parity-effort warn");
   assert.match(effortAnomaly.summary, /低于 High/);
   assert.equal(evalLow.lights.find((l) => l.id === "parity")?.state, "warn");
+});
+
+test("ops_health_snapshot monitors agy-specflow.viblab.dev/health (incl. lastReconcileAt) and agy-specflow-runner.service", async () => {
+  const sfDef = DEFAULT_WORKERS.find((w) => w.id === "edge-specflow");
+  assert.ok(sfDef, "DEFAULT_WORKERS must include edge-specflow");
+  assert.equal(sfDef.url, "https://agy-specflow.viblab.dev/health");
+  assert.equal(isDebouncedExternalProbeKey("worker-down:agy-specflow-bridge"), true);
+
+  const probed = await probeWorker(sfDef, async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      provider: "specflow",
+      specflowConfigured: true,
+      webhookConfigured: true,
+      githubWebhookConfigured: true,
+      runnerOnline: true,
+      pendingJobsCount: 0,
+      projectsCount: 2,
+      activeWatchers: 1,
+      lastReconcileAt: "2026-12-01T13:50:00.000Z",
+      staleWorkItemsCount: 0,
+      stuckSessionsCount: 0,
+    }),
+  }));
+  assert.equal(probed.ok, true);
+  assert.equal(probed.provider, "specflow");
+  assert.equal(probed.lastReconcileAt, "2026-12-01T13:50:00.000Z");
+
+  // Healthy SpecFlow worker + agy-specflow-runner.service -> 0 anomalies, 7 green lights
+  const healthy = evaluateHealth({
+    ...HEALTHY_INPUT,
+    workers: [...HEALTHY_INPUT.workers, probed],
+    services: [
+      ...HEALTHY_INPUT.services,
+      { scope: "ubuntu", name: "agy-specflow-runner.service", active: true, status: "active" },
+    ],
+  });
+  assert.equal(healthy.status, "ok");
+  assert.equal(healthy.anomalies.length, 0);
+  assert.equal(healthy.lights.length, 7);
+  assert.equal(healthy.lights.find((l) => l.id === "edge-specflow")?.state, "ok");
+
+  // Stale lastReconcileAt (>45m) + staleWorkItemsCount > 0 -> warn anomalies; runner service down -> crit
+  const degraded = evaluateHealth({
+    ...HEALTHY_INPUT,
+    workers: [
+      ...HEALTHY_INPUT.workers,
+      {
+        ...probed,
+        lastReconcileAt: "2026-12-01T12:00:00.000Z",
+        staleWorkItemsCount: 2,
+      },
+    ],
+    services: [
+      ...HEALTHY_INPUT.services,
+      { scope: "ubuntu", name: "agy-specflow-runner.service", active: false, status: "failed" },
+    ],
+  });
+  assert.equal(degraded.status, "crit");
+  const keys = new Map(degraded.anomalies.map((a) => [a.dedupeKey, a]));
+  assert.equal(keys.get("specflow-reconcile-stale:agy-specflow-bridge")?.severity, "warn");
+  assert.equal(keys.get("specflow-stale-items:agy-specflow-bridge")?.severity, "warn");
+  assert.equal(keys.get("svc-down:ubuntu:agy-specflow-runner.service")?.severity, "crit");
+  assert.equal(degraded.lights.find((l) => l.id === "edge-specflow")?.state, "warn");
+  assert.equal(degraded.lights.find((l) => l.id === "runners")?.state, "err");
+
+  // probeSystemdServices explicitly checks agy-specflow-runner.service under ubuntu user
+  const cmds = [];
+  const svcs = await probeSystemdServices(async (bin, args) => {
+    cmds.push(`${bin} ${args.join(" ")}`);
+    return { ok: true, code: 0, stdout: bin === "id" ? "1001" : "active", stderr: "", ms: 1 };
+  });
+  assert.ok(
+    svcs.some((s) => s.scope === "ubuntu" && s.name === "agy-specflow-runner.service" && s.active)
+  );
+  assert.ok(cmds.some((c) => c.includes("agy-specflow-runner.service")));
 });
