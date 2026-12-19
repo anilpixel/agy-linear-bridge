@@ -1135,18 +1135,44 @@ export class AccountPool {
   /**
    * Build a sanitized non-secret summary for `/health` heartbeats and CLI inspection.
    */
-  async getPoolSummary({ modelGroup = "gemini", probeQuotas = false, projectsConfig = null } = {}) {
+  async getPoolSummary({
+    modelGroup = "gemini",
+    probeQuotas = false,
+    refreshExternal = true,
+    projectsConfig = null,
+  } = {}) {
     if (!this.isMultiAccountEnabled()) {
       return [];
     }
     const cfg = this.getAccountsConfig();
     const projects = Array.isArray(projectsConfig?.projects) ? projectsConfig.projects : [];
+    const extPayload =
+      !probeQuotas && refreshExternal && (cfg.quotasApiUrl || cfg.quotasFile)
+        ? await this._loadExternalQuotasPayload(cfg)
+        : null;
+    const extAccounts = Array.isArray(extPayload?.accounts) ? extPayload.accounts : [];
+    const now = this.nowFn();
     const results = [];
     for (const acc of cfg.accounts) {
       const cacheKey = `${acc.id}:${modelGroup}`;
-      const quotaInfo = probeQuotas
-        ? await this.probeAccountQuota(acc, modelGroup)
-        : this._quotaCache.get(cacheKey)?.info || null;
+      let quotaInfo;
+      if (probeQuotas) {
+        quotaInfo = await this.probeAccountQuota(acc, modelGroup);
+      } else {
+        quotaInfo = this._quotaCache.get(cacheKey)?.info || null;
+        if (acc.email && extAccounts.length > 0) {
+          const matched = extAccounts.find(
+            (entry) => String(entry?.email || "").trim().toLowerCase() === acc.email
+          );
+          if (matched) {
+            const parsed = parseQuotaSnapshot(matched, modelGroup);
+            if (parsed.available) {
+              quotaInfo = { ...parsed, source: "external" };
+              this._quotaCache.set(cacheKey, { fetchedAt: now, info: quotaInfo });
+            }
+          }
+        }
+      }
       const eligibleProjectsCount = projects.filter((p) => {
         if (!acc.enabled) return false;
         if (acc.projects.length > 0 && p.key && !acc.projects.includes(p.key)) return false;

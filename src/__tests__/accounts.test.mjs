@@ -1523,3 +1523,68 @@ test("EdgeRunner._activeCountForAccount does not double-count watched sessions d
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("getPoolSummary refreshes stale cached external quotas on heartbeat without spawning CLI", async () => {
+  const tmp = makeTempDir();
+  try {
+    const accountsFile = path.join(tmp, "accounts.json");
+    fs.writeFileSync(
+      accountsFile,
+      JSON.stringify({
+        version: 1,
+        defaultAccount: "lina",
+        quotaCacheTtlMs: 60_000,
+        quotasApiUrl: "http://127.0.0.1:8099/api/model-quotas",
+        accounts: [
+          { id: "lina", email: "linayanse@gmail.com", label: "Lina", enabled: true, projects: [] },
+        ],
+      }),
+      "utf8"
+    );
+    let now = 1_000_000;
+    let apiQuotaWeekly = 0;
+    let cliCalled = 0;
+    const pool = new AccountPool({
+      config: { paths: { accountsFile }, launcher: { agyBin: "agy" } },
+      nowFn: () => now,
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          accounts: [
+            {
+              email: "linayanse@gmail.com",
+              buckets: [
+                { key: "gemini-5h", group: "gemini", remainingPct: 89.1, resetTime: "2026-12-19T19:00:00Z" },
+                { key: "gemini-weekly", group: "gemini", remainingPct: apiQuotaWeekly, resetTime: "2026-12-20T10:00:00Z" },
+              ],
+            },
+          ],
+        }),
+      }),
+      execFileImpl: async () => {
+        cliCalled += 1;
+        throw new Error("CLI should not be spawned on heartbeat");
+      },
+    });
+
+    const s1 = await pool.getPoolSummary({ probeQuotas: false });
+    assert.equal(s1[0].pctWeekly, 0);
+    assert.equal(s1[0].exhausted, true);
+    assert.equal(s1[0].weeklyResetTime, "2026-12-20T10:00:00Z");
+    assert.equal(cliCalled, 0);
+
+    // Advance past TTL and simulate quota recovery in external Dash API
+    now += 65_000;
+    apiQuotaWeekly = 92.4;
+    const s2 = await pool.getPoolSummary({ probeQuotas: false });
+    assert.equal(s2[0].pct5h, 89.1);
+    assert.equal(s2[0].pctWeekly, 92.4);
+    assert.equal(s2[0].exhausted, false);
+    assert.equal(s2[0].quotaSource, "external");
+    assert.equal(s2[0].resetTime5h, "2026-12-19T19:00:00Z");
+    assert.equal(s2[0].weeklyResetTime, "2026-12-20T10:00:00Z");
+    assert.equal(cliCalled, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
