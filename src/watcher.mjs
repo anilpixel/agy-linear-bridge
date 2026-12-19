@@ -43,6 +43,13 @@ export class RemoteStreamWatcher {
     return count;
   }
 
+  isWatching(agentSessionId) {
+    const clean = String(agentSessionId || "").trim();
+    if (!clean) return false;
+    const entry = this.active.get(clean);
+    return Boolean(entry && !entry.stopped);
+  }
+
   _isSessionActive(agentSessionId) {
     return this.sessionStore?.get(agentSessionId)?.status === "active";
   }

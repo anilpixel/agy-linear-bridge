@@ -15,7 +15,6 @@
       "agyBin": "/home/ubuntu/.local/bin/agy",
       "linuxUser": "",
       "weight": 1,
-      "maxConcurrent": 2,
       "projects": []
     },
     {
@@ -27,7 +26,6 @@
       "agyBin": "/home/ubuntu/.local/bin/agy",
       "linuxUser": "",
       "weight": 1,
-      "maxConcurrent": 2,
       "projects": []
     }
   ]

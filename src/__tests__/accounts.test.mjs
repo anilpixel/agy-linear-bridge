@@ -8,7 +8,17 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
   AccountPool,
+  DEFAULT_ACTIVE_COUNT_PENALTY,
+  DEFAULT_LRU_BONUS,
+  DEFAULT_RECENT_30M_PENALTY,
+  DEFAULT_WEEKLY_EXPIRY_5H_FLOOR_PCT,
+  DEFAULT_WEEKLY_EXPIRY_EXPONENT,
+  DEFAULT_WEEKLY_EXPIRY_MAX_BONUS,
+  DEFAULT_WEEKLY_EXPIRY_MIN_WEEKLY_PCT,
+  DEFAULT_WEEKLY_EXPIRY_QUOTA_POWER,
+  DEFAULT_WEEKLY_EXPIRY_WINDOW_HOURS,
   buildAccountSpawnSpec,
+  computeWeeklyExpiryBonus,
   inferModelGroup,
   isFailoverEligibleLaunchError,
   loadAccountsConfig,
@@ -118,9 +128,12 @@ test("loadAccountsConfig returns inactive empty pool when accounts.json is absen
 
     const loaded = loadAccountsConfig(accountsPath, {});
     assert.equal(loaded.defaultAccount, "ezios");
+    assert.equal(loaded.weeklyExpiryWindowHours, DEFAULT_WEEKLY_EXPIRY_WINDOW_HOURS);
+    assert.equal(loaded.weeklyExpiryMaxBonus, DEFAULT_WEEKLY_EXPIRY_MAX_BONUS);
     assert.equal(loaded.accounts.length, 2);
     assert.equal(loaded.accounts[0].email, "ezios@example.com");
     assert.equal(loaded.accounts[0].maxConcurrent, 3);
+    assert.equal(loaded.accounts[1].maxConcurrent, null);
     assert.deepEqual(loaded.accounts[1].projects, ["jianghu", "acnh-hanzi-ipad"]);
 
     // Reject duplicate IDs
@@ -529,10 +542,13 @@ test("RemoteAgentLauncher & RemoteStreamWatcher pass isolated account HOME env a
     const restored = watcher.restoreActiveSessions();
     assert.equal(restored, 1);
     assert.equal(watcher.activeCountByAccount("acc3"), 1);
+    assert.equal(watcher.isWatching("sess-1"), true);
+    assert.equal(watcher.isWatching("sess-missing"), false);
     assert.equal(spawnCalls.length, 1);
     assert.equal(spawnCalls[0].opts.env.HOME, acc3.homeDir);
     assert.equal(spawnCalls[0].args[spawnCalls[0].args.indexOf("--agy-bin") + 1], "/opt/bin/agy-real");
     watcher.stopAll();
+    assert.equal(watcher.isWatching("sess-1"), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -1001,6 +1017,508 @@ print("OK")
       { cwd: path.resolve(import.meta.dirname, "../.."), encoding: "utf8" }
     );
     assert.equal(out.trim(), "OK");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseQuotaSnapshot preserves weeklyResetTime/resetTime5h, maps 3p -> claude, treats disabled:true as 0%, and ignores <2020 sentinel timestamps", () => {
+  const cliWith3pAndSentinels = {
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              {
+                id: "gemini-5h",
+                window: "5h",
+                remaining_fraction: 0.85,
+                reset_time: "2026-12-19T19:00:00Z",
+              },
+              {
+                id: "gemini-weekly-stale",
+                window: "weekly",
+                remaining_fraction: 0.4,
+                reset_time: "1970-01-01T00:00:00Z",
+              },
+              {
+                id: "gemini-weekly-real",
+                window: "weekly",
+                remaining_fraction: 0.355,
+                reset_time: "2026-12-20T01:00:00Z",
+              },
+            ],
+          },
+          {
+            name: "3P Models",
+            buckets: [
+              {
+                id: "3p-5h",
+                window: "5h",
+                remaining_fraction: 0.9,
+                reset_time: "2026-12-19T18:00:00Z",
+              },
+              {
+                id: "3p-weekly",
+                window: "weekly",
+                remaining_fraction: 1,
+                disabled: true,
+                reset_time: "1970-01-01T00:00:00Z",
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  const gem = parseQuotaSnapshot(cliWith3pAndSentinels, "gemini");
+  assert.equal(gem.available, true);
+  assert.equal(gem.pct5h, 85);
+  assert.equal(gem.pctWeekly, 35.5);
+  assert.equal(gem.exhausted, false);
+  assert.equal(gem.resetTime5h, "2026-12-19T19:00:00Z");
+  assert.equal(gem.weeklyResetTime, "2026-12-20T01:00:00Z");
+
+  // 3P Models maps to "claude", disabled:true forces 0% / exhausted, and 1970 sentinel is ignored
+  const claude = parseQuotaSnapshot(cliWith3pAndSentinels, "claude");
+  assert.equal(claude.available, true);
+  assert.equal(claude.pct5h, 90);
+  assert.equal(claude.pctWeekly, 0);
+  assert.equal(claude.exhausted, true);
+  assert.equal(claude.resetTime5h, "2026-12-19T18:00:00Z");
+  assert.equal(claude.weeklyResetTime, null);
+
+  // Also test 3p bucket key under an unrelated group name + VibLab Dash format with group:"3p"
+  const cliUnlabeled3p = {
+    command: {
+      data: {
+        groups: [
+          {
+            name: "Third-Party",
+            buckets: [
+              { id: "3p-5h", window: "5h", remaining_fraction: 0.5, reset_time: "2026-12-19T20:00:00Z" },
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 0.7, reset_time: "2026-12-21T00:00:00Z" },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  const claudeKeyFallback = parseQuotaSnapshot(cliUnlabeled3p, "claude");
+  assert.equal(claudeKeyFallback.available, true);
+  assert.equal(claudeKeyFallback.pct5h, 50);
+  assert.equal(claudeKeyFallback.pctWeekly, 70);
+  assert.equal(claudeKeyFallback.weeklyResetTime, "2026-12-21T00:00:00Z");
+
+  const dash3p = {
+    email: "ezios@example.com",
+    buckets: [
+      { key: "3p-5h", group: "3p", remainingPct: 100, disabled: true, resetTime: "1970-01-01T00:00:00Z" },
+      { key: "3p-weekly", group: "3p", remainingPct: 80, resetTime: "2019-12-31T23:59:59Z" },
+    ],
+  };
+  const dashClaude = parseQuotaSnapshot(dash3p, "claude");
+  assert.equal(dashClaude.available, true);
+  assert.equal(dashClaude.pct5h, 0);
+  assert.equal(dashClaude.exhausted, true);
+  assert.equal(dashClaude.resetTime5h, null);
+  assert.equal(dashClaude.weeklyResetTime, null);
+  assert.equal(dashClaude.resetTime, null);
+
+  // Guard against misclassifying "Gemini 3Pro" / "gemini-3pro" as "claude" (3p)
+  const gemini3ProCli = {
+    command: {
+      data: {
+        groups: [
+          {
+            name: "Gemini 3Pro",
+            buckets: [
+              { id: "gemini-3pro-5h", window: "5h", remaining_fraction: 0.75 },
+              { id: "gemini-3pro-weekly", window: "weekly", remaining_fraction: 0.5 },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  const g3Gem = parseQuotaSnapshot(gemini3ProCli, "gemini");
+  assert.equal(g3Gem.available, true);
+  assert.equal(g3Gem.pct5h, 75);
+  assert.equal(g3Gem.pctWeekly, 50);
+  const g3Claude = parseQuotaSnapshot(gemini3ProCli, "claude");
+  assert.equal(g3Claude.available, false);
+});
+
+test("computeWeeklyExpiryBonus & AccountPool scoring: smooth weekly expiry, no maxConcurrent cliff, burst spill to lina, and low-quota guards", async () => {
+  assert.equal(DEFAULT_WEEKLY_EXPIRY_WINDOW_HOURS, 48);
+  assert.equal(DEFAULT_WEEKLY_EXPIRY_MAX_BONUS, 120);
+  assert.equal(DEFAULT_WEEKLY_EXPIRY_EXPONENT, 0.5);
+  assert.equal(DEFAULT_WEEKLY_EXPIRY_QUOTA_POWER, 0.4);
+  assert.equal(DEFAULT_WEEKLY_EXPIRY_5H_FLOOR_PCT, 20);
+  assert.equal(DEFAULT_WEEKLY_EXPIRY_MIN_WEEKLY_PCT, 3);
+  assert.equal(DEFAULT_ACTIVE_COUNT_PENALTY, 10);
+  assert.equal(DEFAULT_RECENT_30M_PENALTY, 5);
+  assert.equal(DEFAULT_LRU_BONUS, 4);
+
+  const nowMs = Date.parse("2026-12-19T14:00:00Z");
+  const hoursFromNow = (h) => new Date(nowMs + h * 3_600_000).toISOString();
+
+  // Direct formula checks
+  const anilBonus = computeWeeklyExpiryBonus(
+    { available: true, exhausted: false, pct5h: 85, pctWeekly: 35.5, weeklyResetTime: hoursFromNow(11) },
+    { nowMs }
+  );
+  assert.equal(anilBonus.hoursLeft, 11);
+  assert.ok(anilBonus.bonus > 85 && anilBonus.bonus < 90, `unexpected anilBonus: ${anilBonus.bonus}`);
+
+  const linaBonus = computeWeeklyExpiryBonus(
+    { available: true, exhausted: false, pct5h: 75, pctWeekly: 5.2, weeklyResetTime: hoursFromNow(20) },
+    { nowMs }
+  );
+  assert.equal(linaBonus.hoursLeft, 20);
+  assert.ok(linaBonus.bonus > 58 && linaBonus.bonus < 62, `unexpected linaBonus: ${linaBonus.bonus}`);
+
+  // Outside 48h window -> bonus 0
+  const eziosBonus = computeWeeklyExpiryBonus(
+    { available: true, exhausted: false, pct5h: 100, pctWeekly: 100, weeklyResetTime: hoursFromNow(136.8) },
+    { nowMs }
+  );
+  assert.equal(eziosBonus.bonus, 0);
+  assert.equal(eziosBonus.hoursLeft, 136.8);
+
+  const tmp = makeTempDir();
+  try {
+    const accountsFile = path.join(tmp, "accounts.json");
+    const quotasFile = path.join(tmp, "quotas.json");
+    // Even if legacy accounts.json still includes maxConcurrent: 2, there must be NO -200 cliff.
+    fs.writeFileSync(
+      accountsFile,
+      JSON.stringify({
+        version: 1,
+        defaultAccount: "ezios",
+        strategy: "quota-balanced",
+        quotasFile,
+        accounts: [
+          { id: "anilpixel", email: "anil@example.com", homeDir: "/home/anil", maxConcurrent: 2 },
+          { id: "lina", email: "lina@example.com", homeDir: "/home/lina", maxConcurrent: 2 },
+          { id: "ezios", email: "ezios@example.com", homeDir: "/home/ezios", maxConcurrent: 2 },
+        ],
+      }),
+      "utf8"
+    );
+
+    const writeQuotas = (accounts) => {
+      fs.writeFileSync(quotasFile, JSON.stringify({ accounts }), "utf8");
+    };
+
+    const project = {
+      key: "jianghu",
+      name: "Jianghu",
+      remoteProjects: { anilpixel: "u-anil", lina: "u-lina", ezios: "u-ezios" },
+    };
+
+    const activeCounts = new Map();
+    const makePool = () =>
+      new AccountPool({
+        config: { paths: { accountsFile }, launcher: { agyBin: "agy" } },
+        nowFn: () => nowMs,
+        getActiveCountByAccountFn: (id) => activeCounts.get(id) || 0,
+      });
+
+    // 1. Idle ordering: anilpixel (~155) > lina (~110) > ezios(100%/100%, 5.7d) (100)
+    writeQuotas([
+      {
+        email: "anil@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 85 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 35.5, resetTime: hoursFromNow(11) },
+        ],
+      },
+      {
+        email: "lina@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 75 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 5.2, resetTime: hoursFromNow(20) },
+        ],
+      },
+      {
+        email: "ezios@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 100 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 100, resetTime: hoursFromNow(136.8) },
+        ],
+      },
+    ]);
+
+    const poolIdle = makePool();
+    const dryIdle = await poolIdle.selectAccount({ project, modelGroup: "gemini", dryRun: true });
+    assert.deepEqual(
+      dryIdle.candidates.map((c) => c.id),
+      ["anilpixel", "lina", "ezios"]
+    );
+    assert.ok(dryIdle.candidates[0].score > 150);
+    assert.ok(dryIdle.candidates[1].score > 108 && dryIdle.candidates[1].score < 115);
+    assert.equal(dryIdle.candidates[2].score, 100);
+    assert.match(dryIdle.reason, /exp=\+/);
+
+    // 2. lina (75%/5.2%, 20h) beats idle ezios (85%/60%, 5.7d) AND ezios (100%/100%, 5.7d)
+    const poolLinaVsEzios100 = makePool();
+    const linaOverEzios100 = await poolLinaVsEzios100.selectAccount({
+      project,
+      modelGroup: "gemini",
+      excludeAccountIds: ["anilpixel"],
+      dryRun: true,
+    });
+    assert.equal(linaOverEzios100.account.id, "lina");
+
+    writeQuotas([
+      {
+        email: "anil@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 85 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 35.5, resetTime: hoursFromNow(11) },
+        ],
+      },
+      {
+        email: "lina@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 75 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 5.2, resetTime: hoursFromNow(20) },
+        ],
+      },
+      {
+        email: "ezios@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 85 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 60, resetTime: hoursFromNow(136.8) },
+        ],
+      },
+    ]);
+
+    const poolNoCliff = makePool();
+    // 3. No -200 slot cliff: anilpixel at activeCount=2 (== maxConcurrent) still beats ezios & lina!
+    activeCounts.set("anilpixel", 2);
+    const noCliffPick = await poolNoCliff.selectAccount({ project, modelGroup: "gemini", dryRun: true });
+    assert.equal(noCliffPick.account.id, "anilpixel");
+    assert.ok(noCliffPick.candidates[0].score > 130, `expected no -200 cliff, got ${noCliffPick.candidates[0].score}`);
+
+    // 4. Burst on anilpixel spills to lina BEFORE ezios
+    activeCounts.clear();
+    const poolBurst = makePool();
+    const burstPicks = [];
+    for (let i = 0; i < 4; i += 1) {
+      const p = await poolBurst.selectAccount({ project, modelGroup: "gemini" });
+      burstPicks.push(p.account.id);
+      activeCounts.set(p.account.id, (activeCounts.get(p.account.id) || 0) + 1);
+    }
+    assert.ok(burstPicks.includes("anilpixel"));
+    assert.ok(burstPicks.includes("lina"), `expected burst to spill to lina, got ${burstPicks.join(",")}`);
+    assert.ok(!burstPicks.includes("ezios"), `expected ezios not picked during burst, got ${burstPicks.join(",")}`);
+    assert.equal(burstPicks[burstPicks.length - 1], "lina");
+
+    // 5. pctWeekly=1% sliver guard tapers lina below healthy ezios (85%/60%)
+    activeCounts.clear();
+    writeQuotas([
+      {
+        email: "lina@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 75 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 1, resetTime: hoursFromNow(20) },
+        ],
+      },
+      {
+        email: "ezios@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 85 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 60, resetTime: hoursFromNow(136.8) },
+        ],
+      },
+    ]);
+    const poolSliver = makePool();
+    const sliverPick = await poolSliver.selectAccount({
+      project,
+      modelGroup: "gemini",
+      excludeAccountIds: ["anilpixel"],
+      dryRun: true,
+    });
+    assert.equal(sliverPick.account.id, "ezios");
+
+    // 6. pct5h=10% floor guard tapers lina below healthy ezios (85%/60%)
+    writeQuotas([
+      {
+        email: "lina@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 10 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 5.2, resetTime: hoursFromNow(20) },
+        ],
+      },
+      {
+        email: "ezios@example.com",
+        buckets: [
+          { key: "gemini-5h", group: "gemini", remainingPct: 85 },
+          { key: "gemini-weekly", group: "gemini", remainingPct: 60, resetTime: hoursFromNow(136.8) },
+        ],
+      },
+    ]);
+    const poolFloor5h = makePool();
+    const floor5hPick = await poolFloor5h.selectAccount({
+      project,
+      modelGroup: "gemini",
+      excludeAccountIds: ["anilpixel"],
+      dryRun: true,
+    });
+    assert.equal(floor5hPick.account.id, "ezios");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("AccountPool.selectAccount serializes concurrent non-dryRun picks so Promise.all dispatches see updated picks and activeCount", async () => {
+  const tmp = makeTempDir();
+  try {
+    const accountsFile = path.join(tmp, "accounts.json");
+    fs.writeFileSync(
+      accountsFile,
+      JSON.stringify({
+        version: 1,
+        defaultAccount: "a1",
+        strategy: "quota-balanced",
+        accounts: [
+          { id: "a1", email: "a1@example.com", homeDir: "/home/a1" },
+          { id: "a2", email: "a2@example.com", homeDir: "/home/a2" },
+        ],
+      }),
+      "utf8"
+    );
+
+    const activeCounts = new Map();
+    let probeCalls = 0;
+    const pool = new AccountPool({
+      config: { paths: { accountsFile }, launcher: { agyBin: "agy" } },
+      getActiveCountByAccountFn: (id) => activeCounts.get(id) || 0,
+      execFileImpl: async () => {
+        probeCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          stdout: JSON.stringify({
+            command: {
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [
+                      { id: "gemini-5h", window: "5h", remaining_fraction: 0.85 },
+                      { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.8 },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+        };
+      },
+    });
+
+    const project = {
+      key: "app",
+      name: "App",
+      remoteProjects: { a1: "u-a1", a2: "u-a2" },
+    };
+
+    const [pick1, pick2] = await Promise.all([
+      pool.selectAccount({
+        project,
+        modelGroup: "gemini",
+        onSelected: (res) => {
+          activeCounts.set(res.account.id, (activeCounts.get(res.account.id) || 0) + 1);
+        },
+      }),
+      pool.selectAccount({
+        project,
+        modelGroup: "gemini",
+        onSelected: (res) => {
+          activeCounts.set(res.account.id, (activeCounts.get(res.account.id) || 0) + 1);
+        },
+      }),
+    ]);
+
+    assert.equal(pick1.account.id, "a1");
+    assert.equal(pick2.account.id, "a2");
+    // Second call saw pick1's activeCount=1 via onSelected inside the serialized mutex
+    const a1InPick2 = pick2.candidates.find((c) => c.id === "a1");
+    assert.equal(a1InPick2.activeCount, 1);
+    assert.ok(probeCalls >= 2);
+
+    // A rejected selectAccount call must not wedge the internal queue
+    await assert.rejects(
+      () => pool.selectAccount({ project: { key: "missing", name: "Missing" }, modelGroup: "gemini" }),
+      /No enabled account/
+    );
+    const pickAfterErr = await pool.selectAccount({ project, modelGroup: "gemini" });
+    assert.ok(["a1", "a2"].includes(pickAfterErr.account.id));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("EdgeRunner._activeCountForAccount does not double-count watched sessions during follow-up or GitHub feedback", () => {
+  const tmp = makeTempDir();
+  try {
+    const config = loadConfig(tmp, {
+      EDGE_BASE_URL: "https://edge.test",
+      RUNNER_SHARED_SECRET: "runsec",
+      RUNNER_ID: "test-runner",
+    });
+
+    const watchedSessions = new Map([["ase-1", { accountId: "anilpixel", stopped: false }]]);
+    const fakeWatcher = {
+      active: watchedSessions,
+      activeCount() {
+        return watchedSessions.size;
+      },
+      activeCountByAccount(id) {
+        let count = 0;
+        for (const e of watchedSessions.values()) {
+          if (e.accountId === id && !e.stopped) count += 1;
+        }
+        return count;
+      },
+      isWatching(sid) {
+        const e = watchedSessions.get(sid);
+        return Boolean(e && !e.stopped);
+      },
+    };
+
+    const runner = new EdgeRunner({
+      config,
+      launcher: {},
+      watcher: fakeWatcher,
+      fetchImpl: async () => new Response("{}"),
+      logger: { log() {}, warn() {}, error() {} },
+    });
+
+    // Session ase-1 is already watched -> activeCount is 1
+    assert.equal(runner._activeCountForAccount("anilpixel"), 1);
+
+    // Follow-up or github_feedback registers activeAccountByJob for ase-1 while watcher is still active -> MUST remain 1 (no double-count)
+    runner.activeAccountByJob.set("job-fu-1", { accountId: "anilpixel", sessionId: "ase-1" });
+    assert.equal(runner._activeCountForAccount("anilpixel"), 1);
+
+    // Once watcher stops ase-1 during resume, activeAccountByJob keeps activeCount at 1
+    watchedSessions.delete("ase-1");
+    assert.equal(runner._activeCountForAccount("anilpixel"), 1);
+
+    // A second distinct unwatched session ase-2 adds +1 -> activeCount is 2
+    runner.activeAccountByJob.set("job-new-2", { accountId: "anilpixel", sessionId: "ase-2" });
+    assert.equal(runner._activeCountForAccount("anilpixel"), 2);
+
+    // When watcher starts ase-1 again before job-fu-1's finally runs -> still 2 (ase-1 watched + ase-2 in-flight), NOT 3
+    watchedSessions.set("ase-1", { accountId: "anilpixel", stopped: false });
+    assert.equal(runner._activeCountForAccount("anilpixel"), 2);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
