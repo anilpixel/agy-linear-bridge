@@ -288,6 +288,20 @@ export class EdgeRunner {
       : 0;
   }
 
+  _isSessionWatched(sessionId, accountId = "") {
+    const cleanSid = String(sessionId || "").trim();
+    if (!cleanSid) return false;
+    if (typeof this.watcher?.isWatching === "function") {
+      return Boolean(this.watcher.isWatching(cleanSid));
+    }
+    if (this.watcher?.active instanceof Map) {
+      const entry = this.watcher.active.get(cleanSid);
+      if (!entry || entry.stopped) return false;
+      return !accountId || !entry.accountId || entry.accountId === accountId;
+    }
+    return false;
+  }
+
   _activeCountForAccount(accountId) {
     const clean = String(accountId || "").trim();
     if (!clean) return 0;
@@ -296,8 +310,23 @@ export class EdgeRunner {
         ? this.watcher.activeCountByAccount(clean)
         : 0;
     let inFlight = 0;
-    for (const accId of this.activeAccountByJob.values()) {
-      if (accId === clean) inFlight += 1;
+    const seenSessions = new Set();
+    for (const rawEntry of this.activeAccountByJob.values()) {
+      const entryAccountId =
+        typeof rawEntry === "string" ? rawEntry : String(rawEntry?.accountId || "");
+      if (entryAccountId !== clean) continue;
+      const entrySessionId =
+        typeof rawEntry === "object" && rawEntry ? String(rawEntry.sessionId || "").trim() : "";
+      if (entrySessionId) {
+        if (this._isSessionWatched(entrySessionId, clean)) {
+          continue;
+        }
+        if (seenSessions.has(entrySessionId)) {
+          continue;
+        }
+        seenSessions.add(entrySessionId);
+      }
+      inFlight += 1;
     }
     return watched + inFlight;
   }
@@ -761,7 +790,10 @@ export class EdgeRunner {
 
       const sessionAccount = this.accountPool.resolveSessionAccount(existing.accountId);
       if (sessionAccount && jobId) {
-        this.activeAccountByJob.set(String(jobId), sessionAccount.id);
+        this.activeAccountByJob.set(String(jobId), {
+          accountId: sessionAccount.id,
+          sessionId: String(agentSessionId || ""),
+        });
       }
 
       const modelChoice = await resolveQuotaFallbackModel({
@@ -1141,12 +1173,23 @@ export class EdgeRunner {
           modelGroup,
           overrideAccountId: attempt === 0 ? accountDirective.accountId : "",
           excludeAccountIds: failedAccountIds,
+          onSelected: (selected) => {
+            if (selected?.account && jobId) {
+              this.activeAccountByJob.set(String(jobId), {
+                accountId: selected.account.id,
+                sessionId: String(agentSessionId || ""),
+              });
+            }
+          },
         });
         selectedAccount = pick.account;
         remoteProject = pick.remoteProject;
         selectionReason = pick.reason;
         if (selectedAccount && jobId) {
-          this.activeAccountByJob.set(String(jobId), selectedAccount.id);
+          this.activeAccountByJob.set(String(jobId), {
+            accountId: selectedAccount.id,
+            sessionId: String(agentSessionId || ""),
+          });
         }
       }
 
@@ -1189,6 +1232,9 @@ export class EdgeRunner {
             { excludeAccountIds: failedAccountIds }
           );
           if (remaining.length > 0) {
+            if (jobId) {
+              this.activeAccountByJob.delete(String(jobId));
+            }
             this.logger.warn?.(
               `[runner] Launch failed on account=${selectedAccount.id} (${launchErr.message}); failing over to another pool account...`
             );
@@ -1420,7 +1466,10 @@ export class EdgeRunner {
     this.watcher.stop(agentSessionId);
     const feedbackAccount = this.accountPool.resolveSessionAccount(existing.accountId);
     if (feedbackAccount && jobId) {
-      this.activeAccountByJob.set(String(jobId), feedbackAccount.id);
+      this.activeAccountByJob.set(String(jobId), {
+        accountId: feedbackAccount.id,
+        sessionId: String(agentSessionId || ""),
+      });
     }
     const baseFeedbackModel = resolveModelSelection({
       launcherConfig: this.config.launcher,

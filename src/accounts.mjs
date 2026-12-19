@@ -69,10 +69,22 @@ export function normalizeAccountEntry(raw) {
     agyBin: expandHomeDir(raw.agyBin || ""),
     linuxUser,
     weight: normalizePositiveNumber(raw.weight, 1),
-    maxConcurrent: Math.max(1, Math.floor(normalizePositiveNumber(raw.maxConcurrent, 2))),
+    maxConcurrent: normalizeNonNegativeInt(raw.maxConcurrent, 0) || null,
     projects,
   };
 }
+
+export const DEFAULT_WEEKLY_EXPIRY_WINDOW_HOURS = 48;
+export const DEFAULT_WEEKLY_EXPIRY_MAX_BONUS = 120;
+export const DEFAULT_WEEKLY_EXPIRY_EXPONENT = 0.5;
+export const DEFAULT_WEEKLY_EXPIRY_QUOTA_POWER = 0.4;
+export const DEFAULT_WEEKLY_EXPIRY_5H_FLOOR_PCT = 20;
+export const DEFAULT_WEEKLY_EXPIRY_MIN_WEEKLY_PCT = 3;
+export const DEFAULT_ACTIVE_COUNT_PENALTY = 10;
+export const DEFAULT_RECENT_30M_PENALTY = 5;
+export const DEFAULT_LRU_BONUS = 4;
+
+const MIN_VALID_RESET_TIME_MS = Date.UTC(2020, 0, 1);
 
 /**
  * Load and normalize `config/accounts.json`.
@@ -84,6 +96,14 @@ export function loadAccountsConfig(accountsFile, env = process.env) {
     defaultAccount: "",
     strategy: "quota-balanced",
     quotaCacheTtlMs: normalizeNonNegativeInt(env?.ACCOUNT_QUOTA_CACHE_TTL_MS, 60_000),
+    weeklyExpiryWindowHours: normalizeNonNegativeInt(
+      env?.ACCOUNT_WEEKLY_EXPIRY_WINDOW_HOURS,
+      DEFAULT_WEEKLY_EXPIRY_WINDOW_HOURS
+    ),
+    weeklyExpiryMaxBonus: normalizeNonNegativeInt(
+      env?.ACCOUNT_WEEKLY_EXPIRY_MAX_BONUS,
+      DEFAULT_WEEKLY_EXPIRY_MAX_BONUS
+    ),
     quotasApiUrl: String(env?.MODEL_QUOTAS_API_URL || "").trim(),
     quotasFile: String(env?.MODEL_QUOTAS_FILE || "").trim(),
     accounts: [],
@@ -123,6 +143,14 @@ export function loadAccountsConfig(accountsFile, env = process.env) {
       parsed?.quotaCacheTtlMs ?? env?.ACCOUNT_QUOTA_CACHE_TTL_MS,
       60_000
     ),
+    weeklyExpiryWindowHours: normalizeNonNegativeInt(
+      parsed?.weeklyExpiryWindowHours ?? env?.ACCOUNT_WEEKLY_EXPIRY_WINDOW_HOURS,
+      DEFAULT_WEEKLY_EXPIRY_WINDOW_HOURS
+    ),
+    weeklyExpiryMaxBonus: normalizeNonNegativeInt(
+      parsed?.weeklyExpiryMaxBonus ?? env?.ACCOUNT_WEEKLY_EXPIRY_MAX_BONUS,
+      DEFAULT_WEEKLY_EXPIRY_MAX_BONUS
+    ),
     quotasApiUrl: String(parsed?.quotasApiUrl || env?.MODEL_QUOTAS_API_URL || "").trim(),
     quotasFile: expandHomeDir(parsed?.quotasFile || env?.MODEL_QUOTAS_FILE || ""),
     accounts,
@@ -143,6 +171,8 @@ export function getAccountsConfig(config, env = process.env) {
       defaultAccount: "",
       strategy: "quota-balanced",
       quotaCacheTtlMs: 60_000,
+      weeklyExpiryWindowHours: DEFAULT_WEEKLY_EXPIRY_WINDOW_HOURS,
+      weeklyExpiryMaxBonus: DEFAULT_WEEKLY_EXPIRY_MAX_BONUS,
       quotasApiUrl: "",
       quotasFile: "",
       accounts: [],
@@ -375,20 +405,41 @@ export function buildAccountSpawnSpec({
   };
 }
 
+const THIRD_PARTY_GROUP_RE = /(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])/i;
+
+function inferQuotaGroupFromText(text) {
+  const lower = String(text || "").trim().toLowerCase();
+  if (lower.includes("claude") || THIRD_PARTY_GROUP_RE.test(lower)) return "claude";
+  if (lower.includes("gemini")) return "gemini";
+  return "";
+}
+
+function normalizeResetTimestamp(rawTs) {
+  if (rawTs === undefined || rawTs === null || rawTs === "") return null;
+  const ms = typeof rawTs === "number" ? rawTs : Date.parse(String(rawTs));
+  if (!Number.isFinite(ms) || ms < MIN_VALID_RESET_TIME_MS) {
+    return null;
+  }
+  return rawTs;
+}
+
 /**
  * Parse quota percentages for a model group from either:
  * 1. `agy usage --json` output (`command.data.groups[].buckets[]`)
  * 2. VibLab Dash `model-quotas.json` account entry (`buckets[]`)
  */
 export function parseQuotaSnapshot(raw, modelGroup = "gemini") {
-  const group = String(modelGroup || "gemini").trim().toLowerCase();
+  const group =
+    inferQuotaGroupFromText(modelGroup) || String(modelGroup || "gemini").trim().toLowerCase();
   const buckets = [];
 
   if (Array.isArray(raw?.buckets)) {
     for (const b of raw.buckets) {
+      const key = String(b?.key || b?.id || "").toLowerCase();
+      const rawGroup = String(b?.group || "").trim().toLowerCase();
       buckets.push({
-        key: String(b?.key || b?.id || "").toLowerCase(),
-        group: String(b?.group || "").toLowerCase(),
+        key,
+        group: inferQuotaGroupFromText(rawGroup) || rawGroup || inferQuotaGroupFromText(key),
         window: String(b?.window || "").toLowerCase(),
         pct: extractRemainingPct(b),
         resetTime: b?.resetTime || b?.reset_time || null,
@@ -401,13 +452,10 @@ export function parseQuotaSnapshot(raw, modelGroup = "gemini") {
     for (const g of cliGroups) {
       const gName = String(g?.name || "").toLowerCase();
       for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
+        const key = String(b?.id || b?.key || "").toLowerCase();
         buckets.push({
-          key: String(b?.id || b?.key || "").toLowerCase(),
-          group: gName.includes("claude")
-            ? "claude"
-            : gName.includes("gemini")
-              ? "gemini"
-              : "",
+          key,
+          group: inferQuotaGroupFromText(gName) || inferQuotaGroupFromText(key),
           window: String(b?.window || "").toLowerCase(),
           pct: extractRemainingPct(b),
           resetTime: b?.reset_time || b?.resetTime || null,
@@ -429,27 +477,54 @@ export function parseQuotaSnapshot(raw, modelGroup = "gemini") {
       pctWeekly: null,
       exhausted: false,
       resetTime: null,
+      weeklyResetTime: null,
+      resetTime5h: null,
     };
   }
 
   let pct5h = null;
   let pctWeekly = null;
   let resetTime = null;
+  let weeklyResetTime = null;
+  let resetTime5h = null;
+
+  const pickEarlierTimestamp = (prev, next) => {
+    const validNext = normalizeResetTimestamp(next);
+    if (!validNext) return prev;
+    const validPrev = normalizeResetTimestamp(prev);
+    if (!validPrev) return validNext;
+    const prevMs = typeof validPrev === "number" ? validPrev : Date.parse(String(validPrev));
+    const nextMs = typeof validNext === "number" ? validNext : Date.parse(String(validNext));
+    if (nextMs < prevMs) {
+      return validNext;
+    }
+    return validPrev;
+  };
 
   for (const b of matching) {
+    const validResetTime = normalizeResetTimestamp(b.resetTime);
     const isWeekly = b.window.includes("week") || b.key.includes("week");
     const is5h = b.window.includes("5h") || b.key.includes("5h") || b.window.includes("hour");
     if (isWeekly) {
       pctWeekly = pctWeekly === null ? b.pct : Math.min(pctWeekly, b.pct);
-      if (b.pct <= 0 && b.resetTime) resetTime = b.resetTime;
+      if (validResetTime) {
+        weeklyResetTime = pickEarlierTimestamp(weeklyResetTime, validResetTime);
+      }
+      if (b.pct <= 0 && validResetTime) resetTime = validResetTime;
     } else if (is5h) {
       pct5h = pct5h === null ? b.pct : Math.min(pct5h, b.pct);
-      if (b.pct <= 0 && b.resetTime && !resetTime) resetTime = b.resetTime;
+      if (validResetTime) {
+        resetTime5h = pickEarlierTimestamp(resetTime5h, validResetTime);
+      }
+      if (b.pct <= 0 && validResetTime && !resetTime) resetTime = validResetTime;
     } else {
       pct5h = pct5h === null ? b.pct : Math.min(pct5h, b.pct);
+      if (validResetTime) {
+        resetTime5h = pickEarlierTimestamp(resetTime5h, validResetTime);
+      }
     }
-    if (!resetTime && b.resetTime) {
-      resetTime = b.resetTime;
+    if (!resetTime && validResetTime) {
+      resetTime = validResetTime;
     }
   }
 
@@ -472,11 +547,77 @@ export function parseQuotaSnapshot(raw, modelGroup = "gemini") {
     pctWeekly: Math.round(effWeekly * 10) / 10,
     exhausted,
     resetTime,
+    weeklyResetTime,
+    resetTime5h,
   };
+}
+
+/**
+ * Compute a smooth, bounded "use-it-or-lose-it" urgency bonus for accounts with spare weekly
+ * quota resetting within `expiryWindowHours` (default 48h). Uses a floor-boosted concave weekly
+ * factor `(0.5 + 0.5 * (pctWeekly/100)^0.4)` and concave urgency `(1 - hoursLeft/48)^0.5` so
+ * expiring accounts burn down spare quota before freshly reset accounts, while tapering smoothly
+ * when weekly quota drops below `minWeeklyPct` (default 3%) or 5h headroom drops below
+ * `floor5hPct` (default 20%) and remaining strictly below the exhaustion (-1000) penalty.
+ */
+export function computeWeeklyExpiryBonus(
+  quotaInfo,
+  {
+    nowMs = Date.now(),
+    expiryWindowHours = DEFAULT_WEEKLY_EXPIRY_WINDOW_HOURS,
+    maxBonus = DEFAULT_WEEKLY_EXPIRY_MAX_BONUS,
+    exponent = DEFAULT_WEEKLY_EXPIRY_EXPONENT,
+    quotaPower = DEFAULT_WEEKLY_EXPIRY_QUOTA_POWER,
+    floor5hPct = DEFAULT_WEEKLY_EXPIRY_5H_FLOOR_PCT,
+    minWeeklyPct = DEFAULT_WEEKLY_EXPIRY_MIN_WEEKLY_PCT,
+  } = {}
+) {
+  if (
+    !quotaInfo?.available ||
+    quotaInfo.exhausted ||
+    !(Number(quotaInfo.pct5h) > 0) ||
+    !(Number(quotaInfo.pctWeekly) > 0) ||
+    !quotaInfo.weeklyResetTime ||
+    !(Number(expiryWindowHours) > 0) ||
+    !(Number(maxBonus) > 0)
+  ) {
+    return { bonus: 0, hoursLeft: null };
+  }
+
+  const rawReset = quotaInfo.weeklyResetTime;
+  const resetMs = typeof rawReset === "number" ? rawReset : Date.parse(String(rawReset));
+  if (!Number.isFinite(resetMs) || resetMs <= nowMs) {
+    return { bonus: 0, hoursLeft: null };
+  }
+
+  const hoursLeft = (resetMs - nowMs) / 3_600_000;
+  const roundedHours = Math.round(hoursLeft * 10) / 10;
+  if (hoursLeft >= expiryWindowHours) {
+    return { bonus: 0, hoursLeft: roundedHours };
+  }
+
+  const urgency = Math.max(0, Math.min(1, 1 - hoursLeft / expiryWindowHours));
+  const pctWeeklyRatio = Math.max(0, Math.min(1, Number(quotaInfo.pctWeekly) / 100));
+  const quotaFactor = 0.5 + 0.5 * Math.pow(pctWeeklyRatio, quotaPower);
+  const weeklyGuard =
+    Number(minWeeklyPct) > 0
+      ? Math.max(0, Math.min(1, Number(quotaInfo.pctWeekly) / Number(minWeeklyPct)))
+      : 1;
+  const headroom5h =
+    Number(floor5hPct) > 0
+      ? Math.max(0, Math.min(1, Number(quotaInfo.pct5h) / Number(floor5hPct)))
+      : 1;
+  const bonus =
+    Math.round(
+      Number(maxBonus) * quotaFactor * weeklyGuard * headroom5h * Math.pow(urgency, exponent) * 100
+    ) / 100;
+
+  return { bonus, hoursLeft: roundedHours };
 }
 
 function extractRemainingPct(bucket) {
   if (!bucket || typeof bucket !== "object") return null;
+  if (bucket.disabled === true) return 0;
   if (bucket.remainingPct !== undefined && bucket.remainingPct !== null) {
     const n = Number(bucket.remainingPct);
     if (Number.isFinite(n)) return Math.min(100, Math.max(0, n));
@@ -531,6 +672,7 @@ export class AccountPool {
     this._totalPicks = new Map();
     this._lastPickedId = null;
     this._rrIndex = 0;
+    this._selectQueue = Promise.resolve();
   }
 
   getAccountsConfig() {
@@ -707,6 +849,8 @@ export class AccountPool {
         pctWeekly: null,
         exhausted: false,
         resetTime: null,
+        weeklyResetTime: null,
+        resetTime5h: null,
         source: "unavailable",
         error: err.message,
       };
@@ -734,16 +878,79 @@ export class AccountPool {
     this._lastPickedId = accountId;
   }
 
+  _scoreCandidate({ account, quotaInfo, nowMs, expiryWindowHours, expiryMaxBonus }) {
+    const activeCount = this._activeCount(account.id);
+    const recent30m = this._recent30mPicks(account.id);
+    const totalPicks = this._totalPicks.get(account.id) || 0;
+    const lruBonus =
+      this._lastPickedId && this._lastPickedId !== account.id ? DEFAULT_LRU_BONUS : 0;
+
+    const baseQuota = quotaInfo?.available
+      ? Math.round((0.65 * (quotaInfo.pct5h ?? 50) + 0.35 * (quotaInfo.pctWeekly ?? 50)) * 100) /
+        100
+      : 50;
+    const { bonus: weeklyExpiryBonus, hoursLeft: weeklyHoursLeft } = computeWeeklyExpiryBonus(
+      quotaInfo,
+      { nowMs, expiryWindowHours, maxBonus: expiryMaxBonus }
+    );
+    const exhaustedPenalty = quotaInfo?.exhausted ? -1000 : 0;
+    const score =
+      Math.round(
+        (baseQuota * account.weight +
+          weeklyExpiryBonus +
+          exhaustedPenalty -
+          activeCount * DEFAULT_ACTIVE_COUNT_PENALTY -
+          recent30m * DEFAULT_RECENT_30M_PENALTY +
+          lruBonus) *
+          100
+      ) / 100;
+
+    return {
+      activeCount,
+      recent30m,
+      totalPicks,
+      lruBonus,
+      baseQuota,
+      weeklyExpiryBonus,
+      weeklyHoursLeft,
+      score,
+    };
+  }
+
   /**
    * Select the best eligible account & resolved `remoteProject` for a new dispatch.
+   * Non-`dryRun` selections are serialized through an internal promise queue so concurrent
+   * dispatches never score identical pre-pick state and stack on the same account.
    */
-  async selectAccount({
+  async selectAccount(opts = {}) {
+    if (opts?.dryRun) {
+      return this._selectAccountUnlocked(opts);
+    }
+    const prev = this._selectQueue;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    this._selectQueue = prev.then(
+      () => gate,
+      () => gate
+    );
+    await prev;
+    try {
+      return await this._selectAccountUnlocked(opts);
+    } finally {
+      release();
+    }
+  }
+
+  async _selectAccountUnlocked({
     project,
     projectsConfig = null,
     modelGroup = "gemini",
     overrideAccountId = "",
     excludeAccountIds = [],
     dryRun = false,
+    onSelected = null,
   }) {
     const cfg = this.getAccountsConfig();
     if (!this.isMultiAccountEnabled()) {
@@ -772,10 +979,7 @@ export class AccountPool {
       const pinned = candidates.find((c) => c.account.id === requestedId);
       if (pinned) {
         const quotaInfo = await this.probeAccountQuota(pinned.account, modelGroup);
-        if (!dryRun) {
-          this._recordPick(pinned.account.id, projectKey);
-        }
-        return {
+        const result = {
           account: pinned.account,
           remoteProject: pinned.remoteProject,
           reason: overrideAccountId
@@ -784,6 +988,13 @@ export class AccountPool {
           quotaInfo,
           candidates: [{ id: pinned.account.id, quotaInfo }],
         };
+        if (!dryRun) {
+          this._recordPick(pinned.account.id, projectKey);
+          if (typeof onSelected === "function") {
+            onSelected(result);
+          }
+        }
+        return result;
       }
     }
 
@@ -791,66 +1002,62 @@ export class AccountPool {
     if (candidates.length === 1) {
       const sole = candidates[0];
       const quotaInfo = await this.probeAccountQuota(sole.account, modelGroup);
-      if (!dryRun) {
-        this._recordPick(sole.account.id, projectKey);
-      }
-      return {
+      const result = {
         account: sole.account,
         remoteProject: sole.remoteProject,
         reason: `only eligible account: ${sole.account.id}`,
         quotaInfo,
         candidates: [{ id: sole.account.id, quotaInfo }],
       };
+      if (!dryRun) {
+        this._recordPick(sole.account.id, projectKey);
+        if (typeof onSelected === "function") {
+          onSelected(result);
+        }
+      }
+      return result;
     }
 
     // 3. Round-robin strategy
     if (cfg.strategy === "round-robin") {
       const chosen = candidates[this._rrIndex % candidates.length];
       this._rrIndex = (this._rrIndex + 1) % candidates.length;
-      if (!dryRun) {
-        this._recordPick(chosen.account.id, projectKey);
-      }
-      return {
+      const result = {
         account: chosen.account,
         remoteProject: chosen.remoteProject,
         reason: `round-robin (${chosen.account.id})`,
         quotaInfo: null,
         candidates: candidates.map((c) => ({ id: c.account.id })),
       };
+      if (!dryRun) {
+        this._recordPick(chosen.account.id, projectKey);
+        if (typeof onSelected === "function") {
+          onSelected(result);
+        }
+      }
+      return result;
     }
 
-    // 4. Quota-balanced + concurrency-aware + LRU scoring
+    // 4. Quota-balanced + weekly-reset expiry urgency + concurrency-aware + LRU scoring
+    const nowMs = this.nowFn();
+    const expiryWindowHours =
+      cfg.weeklyExpiryWindowHours ?? DEFAULT_WEEKLY_EXPIRY_WINDOW_HOURS;
+    const expiryMaxBonus = cfg.weeklyExpiryMaxBonus ?? DEFAULT_WEEKLY_EXPIRY_MAX_BONUS;
+
     const scored = await Promise.all(
       candidates.map(async (cand) => {
         const quotaInfo = await this.probeAccountQuota(cand.account, modelGroup);
-        const activeCount = this._activeCount(cand.account.id);
-        const recent30m = this._recent30mPicks(cand.account.id);
-        const totalPicks = this._totalPicks.get(cand.account.id) || 0;
-        const lruBonus = this._lastPickedId && this._lastPickedId !== cand.account.id ? 6 : 0;
-
-        const baseQuota = quotaInfo.available
-          ? 0.65 * (quotaInfo.pct5h ?? 50) + 0.35 * (quotaInfo.pctWeekly ?? 50)
-          : 50;
-        const exhaustedPenalty = quotaInfo.exhausted ? -1000 : 0;
-        const capacityPenalty = activeCount >= cand.account.maxConcurrent ? -200 : 0;
-        const score =
-          Math.round(
-            (baseQuota * cand.account.weight +
-              exhaustedPenalty +
-              capacityPenalty -
-              activeCount * 22 -
-              recent30m * 10 +
-              lruBonus) *
-              100
-          ) / 100;
-
+        const metrics = this._scoreCandidate({
+          account: cand.account,
+          quotaInfo,
+          nowMs,
+          expiryWindowHours,
+          expiryMaxBonus,
+        });
         return {
           ...cand,
           quotaInfo,
-          activeCount,
-          recent30m,
-          totalPicks,
-          score,
+          ...metrics,
         };
       })
     );
@@ -863,18 +1070,18 @@ export class AccountPool {
     });
 
     const winner = scored[0];
-    if (!dryRun) {
-      this._recordPick(winner.account.id, projectKey);
-    }
-
     const summaryParts = scored.map((s) => {
       const qStr = s.quotaInfo.available
         ? `${s.quotaInfo.pct5h}%/${s.quotaInfo.pctWeekly}%`
         : "n/a";
-      return `${s.account.id}=${s.score}[q=${qStr},act=${s.activeCount}]`;
+      const expStr =
+        s.weeklyExpiryBonus > 0 && s.weeklyHoursLeft !== null
+          ? `,exp=+${s.weeklyExpiryBonus}(${Math.max(1, Math.round(s.weeklyHoursLeft))}h)`
+          : "";
+      return `${s.account.id}=${s.score}[q=${qStr}${expStr},act=${s.activeCount}]`;
     });
 
-    return {
+    const result = {
       account: winner.account,
       remoteProject: winner.remoteProject,
       reason: `quota-balanced (${summaryParts.join(" vs ")})`,
@@ -883,9 +1090,20 @@ export class AccountPool {
         id: s.account.id,
         score: s.score,
         activeCount: s.activeCount,
+        weeklyExpiryBonus: s.weeklyExpiryBonus,
+        weeklyHoursLeft: s.weeklyHoursLeft,
         quotaInfo: s.quotaInfo,
       })),
     };
+
+    if (!dryRun) {
+      this._recordPick(winner.account.id, projectKey);
+      if (typeof onSelected === "function") {
+        onSelected(result);
+      }
+    }
+
+    return result;
   }
 
   /**
@@ -917,18 +1135,44 @@ export class AccountPool {
   /**
    * Build a sanitized non-secret summary for `/health` heartbeats and CLI inspection.
    */
-  async getPoolSummary({ modelGroup = "gemini", probeQuotas = false, projectsConfig = null } = {}) {
+  async getPoolSummary({
+    modelGroup = "gemini",
+    probeQuotas = false,
+    refreshExternal = true,
+    projectsConfig = null,
+  } = {}) {
     if (!this.isMultiAccountEnabled()) {
       return [];
     }
     const cfg = this.getAccountsConfig();
     const projects = Array.isArray(projectsConfig?.projects) ? projectsConfig.projects : [];
+    const extPayload =
+      !probeQuotas && refreshExternal && (cfg.quotasApiUrl || cfg.quotasFile)
+        ? await this._loadExternalQuotasPayload(cfg)
+        : null;
+    const extAccounts = Array.isArray(extPayload?.accounts) ? extPayload.accounts : [];
+    const now = this.nowFn();
     const results = [];
     for (const acc of cfg.accounts) {
       const cacheKey = `${acc.id}:${modelGroup}`;
-      const quotaInfo = probeQuotas
-        ? await this.probeAccountQuota(acc, modelGroup)
-        : this._quotaCache.get(cacheKey)?.info || null;
+      let quotaInfo;
+      if (probeQuotas) {
+        quotaInfo = await this.probeAccountQuota(acc, modelGroup);
+      } else {
+        quotaInfo = this._quotaCache.get(cacheKey)?.info || null;
+        if (acc.email && extAccounts.length > 0) {
+          const matched = extAccounts.find(
+            (entry) => String(entry?.email || "").trim().toLowerCase() === acc.email
+          );
+          if (matched) {
+            const parsed = parseQuotaSnapshot(matched, modelGroup);
+            if (parsed.available) {
+              quotaInfo = { ...parsed, source: "external" };
+              this._quotaCache.set(cacheKey, { fetchedAt: now, info: quotaInfo });
+            }
+          }
+        }
+      }
       const eligibleProjectsCount = projects.filter((p) => {
         if (!acc.enabled) return false;
         if (acc.projects.length > 0 && p.key && !acc.projects.includes(p.key)) return false;
@@ -949,6 +1193,8 @@ export class AccountPool {
         eligibleProjectsCount,
         pct5h: quotaInfo?.available ? quotaInfo.pct5h : null,
         pctWeekly: quotaInfo?.available ? quotaInfo.pctWeekly : null,
+        weeklyResetTime: quotaInfo?.weeklyResetTime || null,
+        resetTime5h: quotaInfo?.resetTime5h || null,
         exhausted: Boolean(quotaInfo?.exhausted),
         quotaSource: quotaInfo?.source || null,
       });
