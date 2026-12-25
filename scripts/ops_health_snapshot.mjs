@@ -73,7 +73,6 @@ function readStreakCount(entry) {
 export const DEFAULT_WORKERS = [
   { id: "edge-ezios", label: "Edge Anilpixel", name: "agy-linear-bridge", provider: "linear", url: "https://agy-linear.viblab.dev/health" },
   { id: "edge-lina", label: "Edge Lina", name: "agy-linear-linear", provider: "linear", url: "https://agy-linear-linear.viblab.dev/health" },
-  { id: "edge-specflow", label: "Edge SpecFlow", name: "agy-specflow-bridge", provider: "specflow", url: "https://agy-specflow.viblab.dev/health" },
 ];
 
 export const SPECFLOW_RECONCILE_MAX_AGE_MS = 45 * 60 * 1000;

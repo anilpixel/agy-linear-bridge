@@ -788,9 +788,12 @@ test("isHighOrAboveEffortModel and collectParitySnapshot allow High/XHigh (incl.
 });
 
 test("ops_health_snapshot monitors agy-specflow.viblab.dev/health (incl. lastReconcileAt) and agy-specflow-runner.service", async () => {
-  const sfDef = DEFAULT_WORKERS.find((w) => w.id === "edge-specflow");
-  assert.ok(sfDef, "DEFAULT_WORKERS must include edge-specflow");
-  assert.equal(sfDef.url, "https://agy-specflow.viblab.dev/health");
+  assert.equal(
+    DEFAULT_WORKERS.some((w) => w.id === "edge-specflow"),
+    false,
+    "DEFAULT_WORKERS must stay Linear-only (no edge-specflow alerts)"
+  );
+  const sfDef = { id: "edge-specflow", label: "Edge SpecFlow", name: "agy-specflow-bridge", provider: "specflow", url: "https://agy-specflow.viblab.dev/health" };
   assert.equal(isDebouncedExternalProbeKey("worker-down:agy-specflow-bridge"), true);
 
   const probed = await probeWorker(sfDef, async () => ({
