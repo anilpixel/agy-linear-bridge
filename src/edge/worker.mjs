@@ -508,13 +508,6 @@ export function createEdgeWorkerHandler({
           return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
         }
 
-        if (deliveryId) {
-          const isNew = await store.markDeliverySeen(`github:${deliveryId}`, "github");
-          if (!isNew) {
-            return Response.json({ ok: true, accepted: false, duplicate: true });
-          }
-        }
-
         const ghEvent = parseGitHubEvent({
           eventName,
           deliveryId,
@@ -523,26 +516,39 @@ export function createEdgeWorkerHandler({
           allowedBotActors: cfg.github.allowedBotActors,
         });
 
-        if (ghEvent) {
-          const bg = processGitHubWebhookOnEdge({
-            ghEvent,
-            cfg,
-            store,
-            linearClient,
-            publicBaseUrl,
-            callbackSecret: cfg.linear.webhookSecret || cfg.linear.clientSecret,
-            fetchImpl,
-            nowFn,
-            pmWebhookOptions,
+        if (!ghEvent) {
+          return Response.json({
+            ok: true,
+            accepted: false,
+            kind: null,
           });
-          const maybeAwait = scheduleBackground(ctx, bg);
-          if (maybeAwait) await maybeAwait;
         }
+
+        if (deliveryId) {
+          const isNew = await store.markDeliverySeen(`github:${deliveryId}`, "github");
+          if (!isNew) {
+            return Response.json({ ok: true, accepted: false, duplicate: true });
+          }
+        }
+
+        const bg = processGitHubWebhookOnEdge({
+          ghEvent,
+          cfg,
+          store,
+          linearClient,
+          publicBaseUrl,
+          callbackSecret: cfg.linear.webhookSecret || cfg.linear.clientSecret,
+          fetchImpl,
+          nowFn,
+          pmWebhookOptions,
+        });
+        const maybeAwait = scheduleBackground(ctx, bg);
+        if (maybeAwait) await maybeAwait;
 
         return Response.json({
           ok: true,
-          accepted: Boolean(ghEvent),
-          kind: ghEvent?.kind || null,
+          accepted: true,
+          kind: ghEvent.kind || null,
         });
       }
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +11,7 @@ import {
   EDGE_SCHEMA_STATEMENTS,
   ensureEdgeSchema,
 } from "../edge/d1-store.mjs";
+import { createEdgeWorkerHandler } from "../edge/worker.mjs";
 import { EdgeRunner } from "../runner.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..");
@@ -562,4 +564,65 @@ test("loadConfig and parseObservabilitySampleRate parse adaptive runner polling 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Edge Worker skips D1 seen_deliveries writes for ignored GitHub webhook events", async () => {
+  const rawDb = createSqliteD1Binding();
+  let seenDeliveriesTouches = 0;
+  const db = {
+    prepare(sql) {
+      if (sql.includes("seen_deliveries")) {
+        seenDeliveriesTouches += 1;
+      }
+      return rawDb.prepare(sql);
+    },
+    batch: (stmts) => rawDb.batch(stmts),
+  };
+
+  const ghSecret = "gh-test-secret";
+  const handler = createEdgeWorkerHandler({ nowFn: () => 1_798_000_000_000 });
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://agy-linear.example.com",
+    LINEAR_CLIENT_ID: "cid",
+    LINEAR_CLIENT_SECRET: "csec",
+    LINEAR_WEBHOOK_SECRET: "lwsec",
+    RUNNER_SHARED_SECRET: "rsec",
+    GITHUB_WEBHOOK_SECRET: ghSecret,
+  };
+
+  const sendGitHub = (eventName, deliveryId, payloadObj) => {
+    const body = JSON.stringify(payloadObj);
+    const sig = "sha256=" + crypto.createHmac("sha256", ghSecret).update(body).digest("hex");
+    return handler(
+      new Request("https://agy-linear.example.com/webhooks/github", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-github-event": eventName,
+          "x-github-delivery": deliveryId,
+          "x-hub-signature-256": sig,
+        },
+        body,
+      }),
+      env
+    );
+  };
+
+  const resPush = await sendGitHub("push", "del-push-1", {
+    ref: "refs/heads/main",
+    repository: { full_name: "acme/app" },
+  });
+  assert.equal(resPush.status, 200);
+  assert.deepEqual(await resPush.json(), { ok: true, accepted: false, kind: null });
+  assert.equal(seenDeliveriesTouches, 0, "ignored push event must not touch seen_deliveries");
+
+  const resCheckInProgress = await sendGitHub("check_run", "del-cr-1", {
+    action: "in_progress",
+    repository: { full_name: "acme/app" },
+    check_run: { name: "CI", conclusion: null },
+  });
+  assert.equal(resCheckInProgress.status, 200);
+  assert.deepEqual(await resCheckInProgress.json(), { ok: true, accepted: false, kind: null });
+  assert.equal(seenDeliveriesTouches, 0, "in_progress check_run must not touch seen_deliveries");
 });
